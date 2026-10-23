@@ -33,6 +33,8 @@ wrangler d1 execute watch_party --local --file=./schema.sql
 wrangler d1 execute watch_party --remote --file=./schema.sql
 ```
 
+已有旧数据库时，再执行 `wrangler d1 execute watch_party --remote --file=./migrations/0002_room_recovery.sql`，为 6 位房间码、恢复凭证和成员状态增加字段。
+
 ### Run locally
 
 ```bash

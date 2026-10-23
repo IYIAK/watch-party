@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      0.13.2
+// @version      0.14.0
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -9,6 +9,7 @@
 // @grant        GM_getValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // @grant        GM_addStyle
 // @grant        GM_addValueChangeListener
 // @grant        GM_xmlhttpRequest
@@ -165,7 +166,7 @@
       showFloatingBall: true,
       floatingHintShown: false,
       autoOpenHostVideo: true,
-      blockedSites: []
+      allowedSites: []
     };
     let current = { ...defaults, ...storage.get(CONFIG.settingsKey, {}) };
 
@@ -180,7 +181,7 @@
   })();
 
   // ===========================================================================
-  // Module: siteMatch (which domains are blocked from automatic activation)
+  // Module: siteMatch (which domains are allowed for automatic activation)
   // ---------------------------------------------------------------------------
   // The script installs with `@match *://*/*`. It stays quiet until a video is
   // detected or the user explicitly chooses 「开始一起看」. Users can block
@@ -203,9 +204,10 @@
       return h === e || h.endsWith("." + e);
     }
 
-    function blockedSites() {
-      const list = settings.get().blockedSites;
-      return Array.isArray(list) ? list.map(normalizeHost).filter(Boolean) : [];
+    function allowedSites() {
+      const cfg = settings.get();
+      const list = Array.isArray(cfg.allowedSites) ? cfg.allowedSites : [];
+      return list.map(normalizeHost).filter(Boolean);
     }
 
     function currentHost() {
@@ -213,20 +215,21 @@
     }
     function isBlocked(host) {
       const h = normalizeHost(host || currentHost());
-      return blockedSites().some((entry) => entryMatches(h, entry));
+      const list = allowedSites();
+      return list.length > 0 && !list.some((entry) => entryMatches(h, entry));
     }
     function block(entry) {
       const e = normalizeHost(entry);
-      if (!e || isBlocked(e)) return false;
-      settings.update({ blockedSites: [...blockedSites(), e] });
+      if (!e || allowedSites().some((entry) => entryMatches(e, entry))) return false;
+      settings.update({ allowedSites: [...allowedSites(), e] });
       return true;
     }
     function unblock(entry) {
       const e = normalizeHost(entry);
-      const list = blockedSites();
+      const list = allowedSites();
       const next = list.filter((h) => h !== e);
       if (next.length === list.length) return false;
-      settings.update({ blockedSites: next });
+      settings.update({ allowedSites: next });
       return true;
     }
     function referrerHost() {
@@ -237,7 +240,7 @@
       }
     }
     function listAll() {
-      return { blocked: blockedSites() };
+      return { allowed: allowedSites() };
     }
 
     return {
@@ -284,21 +287,23 @@
   // Module: roomStore (local participant identity + room membership)
   // ===========================================================================
   const roomStore = (() => {
-    let state = storage.get(CONFIG.storageKey, null); // {roomId, participantId, role, hostToken?}
+    const lastKey = "watch-party-last-room-v1";
+    let state = storage.get(CONFIG.storageKey, null); // includes participantToken/recoveryToken
 
     return {
       get: () => (state ? { ...state } : null),
       inRoom: () => Boolean(state && state.roomId && state.participantId),
       save(next) {
         state = next ? { ...next } : null;
-        if (state) storage.set(CONFIG.storageKey, state);
+        if (state) { storage.set(CONFIG.storageKey, state); storage.set(lastKey, state); }
         else storage.del(CONFIG.storageKey);
         return state ? { ...state } : null;
       },
       clear() {
         state = null;
         storage.del(CONFIG.storageKey);
-      }
+      },
+      last: () => storage.get(lastKey, null),
     };
   })();
 
@@ -560,14 +565,20 @@
       createRoom: (displayName) => request("POST", "/rooms", { displayName }),
       joinRoom: (roomId, displayName) =>
         request("POST", `/rooms/${encodeURIComponent(roomId)}/join`, { displayName }),
+      resumeRoom: (roomId, recoveryToken) =>
+        request("POST", `/rooms/${encodeURIComponent(roomId)}/resume`, { recoveryToken }),
+      transferHost: (roomId, hostToken, targetParticipantId) =>
+        request("POST", `/rooms/${encodeURIComponent(roomId)}/transfer`, { hostToken, targetParticipantId }),
+      claimHost: (roomId, participantId, participantToken) =>
+        request("POST", `/rooms/${encodeURIComponent(roomId)}/claim-host`, { participantId, participantToken }),
       // Tell the server we are gone, so coming back does not leave an "offline
       // ghost" of ourselves in the roster. Best effort: leaving must not depend on
       // the network, and the server also drops long-silent participants anyway.
-      leaveRoom: (roomId, participantId, hostToken) =>
+      leaveRoom: (roomId, participantId, hostToken, participantToken) =>
         request(
           "POST",
           `/rooms/${encodeURIComponent(roomId)}/leave`,
-          { participantId, ...(hostToken ? { hostToken } : {}) },
+          { participantId, ...(hostToken ? { hostToken } : {}), ...(participantToken ? { participantToken } : {}) },
           { silent: true }
         ),
       reportState: (roomId, payload) =>
@@ -1477,6 +1488,7 @@
       if (room.role === "host" && pendingJumpId) state.hostJump = { id: pendingJumpId };
       const payload = { participantId: room.participantId, state };
       if (room.role === "host" && room.hostToken) payload.hostToken = room.hostToken;
+      if (room.role !== "host" && room.participantToken) payload.participantToken = room.participantToken;
       lastReportSig = JSON.stringify(state);
       reportInFlight = true;
       try {
@@ -1566,6 +1578,18 @@
         const receivedAt = Date.now();
         data.__clientRttMs = Math.max(0, receivedAt - startedAt);
         apiClient.noteServerTime(data.serverTime, startedAt, receivedAt);
+        const self = (data.participants || []).find((p) => p.participantId === request.participantId);
+        if (self && self.role !== room.role) {
+          roomStore.save({ ...room, role: self.role, ...(self.role === "participant" ? { hostToken: null } : {}) });
+        }
+        if (self && self.role === "host" && (!room.hostToken || room.role !== "host") && room.participantToken) {
+          try {
+            const claimed = await apiClient.claimHost(room.roomId, room.participantId, room.participantToken);
+            roomStore.save({ ...room, role: "host", hostToken: claimed.hostToken });
+          } catch {
+            // The server may still be processing a transfer; the next poll retries.
+          }
+        }
         lastRoomState = data;
         // Someone just joined: push a fresh position immediately instead of
         // letting them align to a stale one (and possibly call us offline).
@@ -3229,6 +3253,7 @@
 
     function renderIdle() {
       const cfg = settings.get();
+      const lastRoom = roomStore.last();
       if (!displayNameDraft && cfg.displayName) displayNameDraft = cfg.displayName;
       body.innerHTML = `
         <div class="wp-panel-head">
@@ -3246,9 +3271,10 @@
             <button class="action" id="wp-create" style="width:100%">创建房间</button>
           </div>
           <div class="row">
-            <input id="wp-join-code" placeholder="房间码" maxlength="4" minlength="4" style="text-transform:uppercase">
+            <input id="wp-join-code" placeholder="房间码" maxlength="6" minlength="6" style="text-transform:uppercase">
             <button class="ghost" id="wp-join">加入</button>
           </div>
+          ${lastRoom && lastRoom.recoveryToken ? `<div class="row"><button class="ghost" id="wp-resume" style="width:100%">进入上次的房间（${escapeHtml(lastRoom.roomId || "") }）</button></div>` : ""}
         </div>
       `;
       const nameInput = body.querySelector("#wp-name");
@@ -3269,6 +3295,8 @@
       });
       setTimeout(() => nameInput.focus(), 0);
       body.querySelector("#wp-settings").addEventListener("click", openSettings);
+      const resumeBtn = body.querySelector("#wp-resume");
+      if (resumeBtn) resumeBtn.addEventListener("click", () => handlers.resume(lastRoom));
       // Proof that the click actually reached the button. If the user reports
       // "clicking does nothing" and this never appears, something is covering the
       // panel (see the overlay probe in open()) — not a logic bug.
@@ -3283,9 +3311,9 @@
         const codeInput = body.querySelector("#wp-join-code");
         const code = codeInput.value.trim().toUpperCase();
         console.info("[一起看] 已点击「加入」，房间码:", code);
-        if (!/^[A-Z0-9]{4}$/.test(code)) {
+        if (!/^[A-Z0-9]{6}$/.test(code)) {
           codeInput.focus();
-          setNotice("请输入4位房间码", false, "error", true);
+          setNotice("请输入6位房间码", false, "error", true);
           return;
         }
         setBusy(ev.currentTarget, "加入中…");
@@ -3336,12 +3364,16 @@
             : mismatch
               ? '<span class="wp-mismatch-tag">不在同一视频</span>'
               : "";
+          const transfer = room.role === "host" && p.role !== "host" && p.status === "active"
+            ? `<button class="ghost wp-transfer" data-participant="${escapeHtml(p.participantId)}">转让</button>` : "";
+          const claim = room.role !== "host" && p.role === "host" && p.status !== "active"
+            ? `<button class="ghost wp-claim-host">成为房主</button>` : "";
           return `<div class="wp-p">
             <span class="wp-dot ${fresh ? "fresh" : "stale"}"></span>
             <span class="wp-name${mismatch ? " wp-mismatch" : ""}">${escapeHtml(p.displayName || "朋友")}${
             p.role === "host" ? '<span class="wp-host-tag">房主</span>' : ""
           }${tag}</span>
-            <span class="wp-time">${playing} ${fmtTime(st)}</span>
+            <span class="wp-time">${playing} ${fmtTime(st)}${claim}${transfer}</span>
           </div>`;
         })
         .join("");
@@ -3473,6 +3505,12 @@
         } else copyFallback(room.roomId);
       });
       body.querySelector("#wp-settings").addEventListener("click", openSettings);
+      body.querySelectorAll(".wp-transfer").forEach((button) => {
+        button.addEventListener("click", () => handlers.transferHost(button.dataset.participant));
+      });
+      body.querySelectorAll(".wp-claim-host").forEach((button) => {
+        button.addEventListener("click", () => handlers.claimHost());
+      });
       const jumpBtn = body.querySelector("#wp-jump");
       if (jumpBtn) jumpBtn.addEventListener("click", () => handlers.jumpToHost());
       const followProgress = body.querySelector("#wp-follow-progress");
@@ -3509,16 +3547,16 @@
 
     function renderSettings() {
       const cfg = settings.get();
-      const blockedSites = siteMatch.listAll().blocked;
-      const blockedSitesMarkup = blockedSites.length
-        ? `${blockedSites
+      const allowedSites = siteMatch.listAll().allowed;
+      const allowedSitesMarkup = allowedSites.length
+        ? `${allowedSites
             .map(
               (host) => `<div class="wp-blocked-row"><span class="wp-blocked-host" title="${escapeHtml(host)}">${escapeHtml(
                 host
               )}</span><button class="ghost wp-unblock-site" data-host="${escapeHtml(host)}">解除</button></div>`
             )
             .join("")}<button class="ghost wp-blocked-clear" id="wp-clear-blocked">全部解除</button>`
-        : '<div class="wp-blocked-empty">暂无已屏蔽域名</div>';
+        : '<div class="wp-blocked-empty">暂无已允许域名</div>';
       body.innerHTML = `
         <h4><button class="ghost wp-back" id="wp-settings-back" aria-label="返回">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
@@ -3554,8 +3592,8 @@
           </div>
         </details>
         <div class="wp-blocked-sites">
-          <div class="wp-blocked-sites-title">已屏蔽域名</div>
-          ${blockedSitesMarkup}
+          <div class="wp-blocked-sites-title">已允许域名</div>
+          ${allowedSitesMarkup}
         </div>
         <div class="wp-settings-row">
           <span class="wp-settings-label">展示模式</span>
@@ -3588,7 +3626,7 @@
       const clearBlocked = body.querySelector("#wp-clear-blocked");
       if (clearBlocked) {
         clearBlocked.addEventListener("click", () => {
-          blockedSites.forEach((host) => siteMatch.unblock(host));
+          allowedSites.forEach((host) => siteMatch.unblock(host));
           render();
         });
       }
@@ -3690,6 +3728,14 @@
         return "房间不存在";
       case "Participant not found":
         return "参与者不存在";
+      case "Recovery expired":
+        return "上次房间已过期，请创建新房间";
+      case "Invalid recovery token":
+        return "上次房间凭证无效，请创建新房间";
+      case "Participant token required":
+        return "成员凭证无效，请重新加入房间";
+      case "Host is still active":
+        return "房主仍在线，暂时不能接管";
       case "Invalid host token":
       case "Host token required":
         return "房主凭证无效";
@@ -3736,6 +3782,7 @@
     jumpToHostVideo(targetState = null) {
       const host = targetState || syncEngine.getMismatchHost();
       if (!host || !host.url) return;
+      try { siteMatch.block(new URL(host.url).hostname); } catch { /* malformed remote URL is handled below */ }
       // The target page can only take over if the script runs there, so match its
       // domain for the user — they just asked to move the room to it.
       // Pause the current (unrelated) video, hand the job to the tab we are about
@@ -3767,8 +3814,11 @@
           roomId: res.roomId,
           participantId: res.participantId,
           role: "host",
-          hostToken: res.hostToken
+          hostToken: res.hostToken,
+          participantToken: res.participantToken,
+          recoveryToken: res.recoveryToken
         });
+        registerMenuCommands();
         console.info("[一起看] 创建房间：3/4 已保存房间", roomStore.get());
         // Creating a room *is* an explicit "I want to sync here" — the host is the
         // timeline. Joining is not: see join() below.
@@ -3792,7 +3842,14 @@
         if (!name) throw new Error("displayName is required");
         const res = await apiClient.joinRoom(code, name);
         console.info("[一起看] 加入房间：2/4 服务端已返回", res);
-        roomStore.save({ roomId: res.roomId, participantId: res.participantId, role: "participant" });
+        roomStore.save({
+          roomId: res.roomId,
+          participantId: res.participantId,
+          role: "participant",
+          participantToken: res.participantToken,
+          recoveryToken: res.recoveryToken
+        });
+        registerMenuCommands();
         console.info("[一起看] 加入房间：3/4 已保存房间", roomStore.get());
         // Joining does *not* start syncing: the member first has to be on the right
         // video anyway. The panel shows the room plus a 「同步当前视频」 button, and
@@ -3808,15 +3865,36 @@
         panelUi.render();
       }
     },
+    async resume(lastRoom) {
+      try {
+        if (!lastRoom || !lastRoom.roomId || !lastRoom.recoveryToken) throw new Error("Recovery expired");
+        const res = await apiClient.resumeRoom(lastRoom.roomId, lastRoom.recoveryToken);
+        roomStore.save({
+          roomId: res.roomId,
+          participantId: res.participantId,
+          role: res.role,
+          hostToken: res.hostToken || lastRoom.hostToken,
+          participantToken: res.participantToken,
+          recoveryToken: res.recoveryToken || lastRoom.recoveryToken
+        });
+        syncEngine.activateOnLoad();
+        panelUi.setNotice("");
+        panelUi.showForRoom();
+      } catch (err) {
+        panelUi.setNotice(noticeForError(err.message), false, "error", true);
+        panelUi.render();
+      }
+    },
     leave() {
       const room = roomStore.get();
       // Best effort, fire-and-forget: the server removes our row so that coming back
       // later does not leave an "offline ghost" of ourselves next to the new one.
       // Leaving must never depend on the network succeeding.
-      if (room) apiClient.leaveRoom(room.roomId, room.participantId, room.hostToken).catch(() => {});
+      if (room) apiClient.leaveRoom(room.roomId, room.participantId, room.hostToken, room.participantToken).catch(() => {});
       // Also releases the cross-tab lock, so another tab can take over cleanly.
       syncEngine.leaveRoom();
       roomStore.clear();
+      registerMenuCommands();
       // Forcing sync is a decision about *this* room's videos, so it does not
       // follow you into the next one.
       settings.update({ forceSync: false });
@@ -3837,6 +3915,34 @@
     jumpToHost() {
       syncEngine.jumpToHost();
       panelUi.setNotice("已同步房主进度");
+    },
+    async transferHost(targetParticipantId) {
+      const room = roomStore.get();
+      if (!room || room.role !== "host") return;
+      if (!window.confirm("确定把房主转让给这位成员吗？")) return;
+      try {
+        await apiClient.transferHost(room.roomId, room.hostToken, targetParticipantId);
+        roomStore.save({ ...room, role: "participant", hostToken: null });
+        syncEngine.deactivate();
+        await syncEngine.fetchNow();
+        panelUi.render();
+      } catch (err) {
+        panelUi.setNotice(noticeForError(err.message), false, "error", true);
+        panelUi.render();
+      }
+    },
+    async claimHost() {
+      const room = roomStore.get();
+      if (!room || !room.participantToken) return;
+      try {
+        const res = await apiClient.claimHost(room.roomId, room.participantId, room.participantToken);
+        roomStore.save({ ...room, role: "host", hostToken: res.hostToken });
+        await syncEngine.activate();
+        panelUi.render();
+      } catch (err) {
+        panelUi.setNotice(noticeForError(err.message), false, "error", true);
+        panelUi.render();
+      }
     }
   });
 
@@ -3882,6 +3988,7 @@
     const hasVideo = syncEngine.detectVideo();
     if (!room && !force && (!settings.get().showFloatingBall || !hasVideo)) return false;
     featureActive = true;
+    if (automatic && hasVideo) siteMatch.block(siteMatch.currentHost());
     try {
       const version =
         (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "dev";
@@ -3937,18 +4044,23 @@
 
   function registerMenuCommands() {
     if (typeof GM_registerMenuCommand !== "function") return;
+    if (registerMenuCommands.ids && typeof GM_unregisterMenuCommand === "function") {
+      registerMenuCommands.ids.forEach((id) => { try { GM_unregisterMenuCommand(id); } catch {} });
+    }
+    registerMenuCommands.ids = [];
     const host = siteMatch.currentHost();
-    GM_registerMenuCommand("开始一起看", () => {
+    registerMenuCommands.ids.push(GM_registerMenuCommand(roomStore.inRoom() ? "继续一起看" : "开始一起看", () => {
+      siteMatch.block(host);
       startMatchedSite({ manual: true });
       panelUi.open();
-    });
-    GM_registerMenuCommand("屏蔽当前域名", () => {
-      const added = siteMatch.block(host);
-      if (added) {
+    }));
+    registerMenuCommands.ids.push(GM_registerMenuCommand("屏蔽当前域名", () => {
+      const removed = siteMatch.unblock(host);
+      if (removed) {
         panelUi.open();
-        panelUi.setNotice(`已屏蔽 ${host}，以后不会自动显示悬浮球`);
-      } else notifyAndOpen(`${host} 已经在屏蔽列表中`);
-    });
+        panelUi.setNotice(`已移除 ${host}，以后不会自动显示悬浮球`);
+      } else notifyAndOpen(`${host} 尚未加入允许列表`);
+    }));
   }
 
   registerMenuCommands();

@@ -33,6 +33,21 @@ export default {
         return json(await service.joinRoom(route.roomId, body));
       }
 
+      if (route.name === "resumeRoom") {
+        const body = await readJson(request);
+        return json(await service.resumeRoom(route.roomId, body));
+      }
+
+      if (route.name === "transferHost") {
+        const body = await readJson(request);
+        return json(await service.transferHost(route.roomId, body));
+      }
+
+      if (route.name === "claimHost") {
+        const body = await readJson(request);
+        return json(await service.claimHost(route.roomId, body));
+      }
+
       if (route.name === "updateState") {
         const body = await readJson(request);
         return json(await service.updateState(route.roomId, body));
@@ -67,6 +82,15 @@ function matchRoute(method, pathname) {
   if (method === "POST" && joinMatch) {
     return { name: "joinRoom", roomId: joinMatch[1] };
   }
+
+  const resumeMatch = pathname.match(/^\/rooms\/([^/]+)\/resume$/);
+  if (method === "POST" && resumeMatch) return { name: "resumeRoom", roomId: resumeMatch[1] };
+
+  const transferMatch = pathname.match(/^\/rooms\/([^/]+)\/transfer$/);
+  if (method === "POST" && transferMatch) return { name: "transferHost", roomId: transferMatch[1] };
+
+  const claimMatch = pathname.match(/^\/rooms\/([^/]+)\/claim-host$/);
+  if (method === "POST" && claimMatch) return { name: "claimHost", roomId: claimMatch[1] };
 
   const leaveMatch = pathname.match(/^\/rooms\/([^/]+)\/leave$/);
   if (method === "POST" && leaveMatch) {

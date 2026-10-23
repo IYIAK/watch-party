@@ -63,7 +63,7 @@
 | `userscript/watch-party.user.js` | 油猴脚本（前端，所有模块打包在一个文件里）。 |
 | `worker/src/index.js` | Cloudflare Worker 入口：HTTP 路由 + CORS。 |
 | `worker/src/room-service.js` | 房间/参与者核心逻辑（创建、加入、状态上报与拉取）。 |
-| `worker/schema.sql` | D1 数据库表结构（`rooms` 和 `participants`）。 |
+| `worker/schema.sql` | D1 数据库表结构（房间、成员和恢复凭证）。 |
 | `worker/wrangler.toml.example` | 复制为 `wrangler.toml` 并填入 D1 数据库 id。 |
 | `tests/` | 基于 `node:test` 的后端测试（含内存版 D1 桩）。 |
 | `fixtures/` | 本地适配器测试用的 HTML 页面。 |
@@ -170,6 +170,12 @@ wrangler d1 execute watch_party --remote --file=./schema.sql
 
 这会建立 `rooms` 和 `participants` 两张表以及相关索引。
 
+如果线上数据库已经初始化过旧版本，请先执行一次迁移，再部署 Worker：
+
+```bash
+wrangler d1 execute watch_party --remote --file=./migrations/0002_room_recovery.sql
+```
+
 ---
 
 ## 第二步：部署后端 Worker 服务
@@ -254,7 +260,7 @@ const CONFIG = {
 > 第一次在某个网站使用：打开视频页等待悬浮球出现即可。没有视频的页面会保持静默，除非从菜单点「开始一起看」。
 
 1. 打开视频页后悬浮球会自动出现。没有视频但要加入房间时，点击浏览器工具栏的 **Tampermonkey 图标 → 菜单中的「开始一起看」** 呼出面板。
-2. 填入你的昵称，点 **Create room（创建房间）**，你就是房主，会得到一个 4 位房间码。进房后右侧才会出现小圆钮（悬浮窗），离开房间后再次隐藏。
+2. 填入你的昵称，点 **Create room（创建房间）**，你就是房主，会得到一个 6 位房间码。进房后右侧才会出现小圆钮（悬浮窗），离开房间后再次隐藏。
 3. 把房间码发给朋友，朋友同样用 Tampermonkey 菜单呼出面板，点 **Join（加入）**、输入房间码即可作为参与者加入。
 4. 两个跟随开关**默认已开启**（面板里可以关）：
    - **自动跟随房主进度**：漂移 > 2 秒时跳转。房主的位置会用服务端时间戳外推到"此刻"，所以轮询延迟不会变成永久偏移。

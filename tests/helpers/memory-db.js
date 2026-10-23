@@ -6,13 +6,15 @@
 export function createMemoryDb() {
   const rooms = new Map();
   const participants = new Map();
+  const roomRecoveries = new Map();
+  const participantRecoveries = new Map();
 
   function prepare(sql) {
     const text = sql.replace(/\s+/g, " ").trim();
-    return new Statement(text, { rooms, participants });
+    return new Statement(text, { rooms, participants, roomRecoveries, participantRecoveries });
   }
 
-  return { prepare, _rooms: rooms, _participants: participants };
+  return { prepare, _rooms: rooms, _participants: participants, _roomRecoveries: roomRecoveries, _participantRecoveries: participantRecoveries };
 }
 
 class Statement {
@@ -54,16 +56,30 @@ class Statement {
     if (sql.startsWith("INSERT INTO participants")) {
       // VALUES (?, ?, ?, 'host'|'participant', '{}', ?, ?)
       const role = sql.includes("'host'") ? "host" : "participant";
-      const [id, room_id, display_name, created_at, updated_at] = p;
+      const [id, room_id, display_name, participant_token_hash, created_at, updated_at] = p;
       participants.set(id, {
         id,
         room_id,
         display_name,
         role,
+        participant_token_hash,
+        inactive_reason: null,
         state_json: "{}",
         created_at,
         updated_at
       });
+      return { success: true };
+    }
+
+    if (sql.startsWith("INSERT INTO room_recoveries")) {
+      const [room_id, expires_at, created_at, updated_at] = p;
+      this.tables.roomRecoveries.set(room_id, { room_id, expires_at, created_at, updated_at });
+      return { success: true };
+    }
+
+    if (sql.startsWith("INSERT INTO participant_recoveries")) {
+      const [room_id, participant_id, recovery_token_hash, display_name, created_at, updated_at] = p;
+      this.tables.participantRecoveries.set(`${room_id}:${participant_id}`, { room_id, participant_id, recovery_token_hash, display_name, role: sql.includes("'host'") ? "host" : "participant", created_at, updated_at });
       return { success: true };
     }
 
@@ -75,6 +91,33 @@ class Statement {
         row.updated_at = updated_at;
       }
       return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE participants SET inactive_reason = NULL")) {
+      const [id, room_id] = p; const row = participants.get(id);
+      if (row && row.room_id === room_id) row.inactive_reason = null;
+      return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE participants SET inactive_reason = 'left'")) {
+      const [updated_at, id, room_id] = p; const row = participants.get(id);
+      if (row && row.room_id === room_id) { row.inactive_reason = "left"; row.updated_at = updated_at; }
+      return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE participants SET inactive_reason = NULL, updated_at")) {
+      const [updated_at, participant_token_hash, id, room_id] = p; const row = participants.get(id);
+      if (row && row.room_id === room_id) { row.inactive_reason = null; row.updated_at = updated_at; row.participant_token_hash = participant_token_hash; }
+      return { success: true };
+    }
+
+    if (sql.startsWith("DELETE FROM participants WHERE room_id = ?")) {
+      const [room_id] = p; for (const [id, row] of participants) if (row.room_id === room_id) participants.delete(id);
+      return { success: true };
+    }
+
+    if (sql.startsWith("DELETE FROM rooms WHERE id = ?")) {
+      rooms.delete(p[0]); return { success: true };
     }
 
     if (sql.startsWith("DELETE FROM participants WHERE id = ? AND room_id = ?")) {
@@ -103,6 +146,35 @@ class Statement {
       return { success: true };
     }
 
+    if (sql.startsWith("UPDATE room_recoveries SET updated_at")) {
+      const [updated_at, room_id] = p; const row = this.tables.roomRecoveries.get(room_id); if (row) row.updated_at = updated_at; return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE participant_recoveries SET role")) {
+      const [updated_at, room_id, participant_id] = p;
+      for (const row of this.tables.participantRecoveries.values()) {
+        if (row.room_id !== room_id) continue;
+        if (participant_id !== undefined && row.participant_id !== participant_id) continue;
+        if (participant_id === undefined && row.role !== "host") continue;
+        row.role = participant_id === undefined ? "participant" : "host";
+        row.updated_at = updated_at;
+      }
+      return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE participants SET role")) {
+      if (sql.includes("WHERE room_id = ? AND role = 'host'")) {
+        for (const row of participants.values()) if (row.room_id === p[0] && row.role === "host") row.role = "participant";
+      } else {
+        const [id, room_id] = p.slice(-2); const row = participants.get(id); if (row && row.room_id === room_id) row.role = "host";
+      }
+      return { success: true };
+    }
+
+    if (sql.startsWith("UPDATE rooms SET host_participant_id")) {
+      const row = rooms.get(p[p.length - 1]); if (row) { row.host_participant_id = p[0]; if (p.length === 4) row.host_token_hash = p[1]; row.updated_at = p[p.length - 2]; } return { success: true };
+    }
+
     throw new Error(`memory-db: unsupported exec statement: ${sql}`);
   }
 
@@ -116,13 +188,34 @@ class Statement {
       return row ? [{ ...row }] : [];
     }
 
+    if (sql.startsWith("SELECT room_id FROM room_recoveries")) {
+      const row = this.tables.roomRecoveries.get(p[0]); return row ? [{ ...row }] : [];
+    }
+
+    if (sql.startsWith("SELECT * FROM room_recoveries")) {
+      const row = this.tables.roomRecoveries.get(p[0]); return row ? [{ ...row }] : [];
+    }
+
+    if (sql.startsWith("SELECT * FROM participant_recoveries")) {
+      const row = [...this.tables.participantRecoveries.values()].find((r) => r.room_id === p[0] && r.recovery_token_hash === p[1]); return row ? [{ ...row }] : [];
+    }
+
+    if (sql.startsWith("SELECT participant_id FROM participant_recoveries")) {
+      const row = [...this.tables.participantRecoveries.values()].find((r) => r.room_id === p[0] && r.role === "host");
+      return row ? [{ participant_id: row.participant_id }] : [];
+    }
+
+    if (sql.startsWith("SELECT id FROM participants WHERE room_id = ? AND inactive_reason IS NULL")) {
+      return [...participants.values()].filter((r) => r.room_id === p[0] && !r.inactive_reason).map((r) => ({ id: r.id }));
+    }
+
     if (sql.startsWith("SELECT * FROM participants WHERE room_id = ? AND id = ?")) {
       const [room_id, id] = p;
       const row = participants.get(id);
       return row && row.room_id === room_id ? [{ ...row }] : [];
     }
 
-    if (sql.startsWith("SELECT id, display_name, role, state_json, updated_at FROM participants WHERE room_id = ?")) {
+    if (sql.startsWith("SELECT id, display_name, role, inactive_reason, state_json, updated_at FROM participants WHERE room_id = ?")) {
       const room_id = p[0];
       const rows = [...participants.values()].filter((r) => r.room_id === room_id);
       // ORDER BY role = 'host' DESC, updated_at DESC
@@ -136,6 +229,7 @@ class Statement {
         id: r.id,
         display_name: r.display_name,
         role: r.role,
+        inactive_reason: r.inactive_reason,
         state_json: r.state_json,
         updated_at: r.updated_at
       }));

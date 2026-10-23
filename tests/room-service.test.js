@@ -27,7 +27,7 @@ test("createRoom returns a host token and persists host participant", async () =
   const { service, db } = makeService();
   const result = await service.createRoom({ displayName: "Alice" });
 
-  assert.match(result.roomId, /^[A-Z0-9]{4}$/);
+  assert.match(result.roomId, /^[A-Z0-9]{6}$/);
   assert.ok(result.participantId.startsWith("p_"));
   assert.ok(result.hostToken.startsWith("h_"));
   assert.equal(result.role, "host");
@@ -101,23 +101,23 @@ test("a null currentTime with nothing to preserve leaves the position absent", a
   assert.equal("currentTime" in state.participants[0].state, false);
 });
 
-test("leaving a room removes the participant row", async () => {
+test("leaving a room keeps the participant row as inactive", async () => {
   const { service } = makeService();
   const host = await service.createRoom({ displayName: "Alice" });
   const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
 
   assert.equal((await service.getState(host.roomId)).participants.length, 2);
 
-  await service.leaveRoom(host.roomId, { participantId: guest.participantId });
+  await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
 
   const after = await service.getState(host.roomId);
-  assert.equal(after.participants.length, 1);
-  assert.equal(after.participants[0].participantId, host.participantId);
+  assert.equal(after.participants.length, 2);
+  assert.equal(after.participants.find((p) => p.participantId === guest.participantId).status, "left");
 
   // Leaving twice, or leaving a room we are not in, must not be an error: the
   // client fires this off without waiting for it.
-  await service.leaveRoom(host.roomId, { participantId: guest.participantId });
-  assert.equal((await service.getState(host.roomId)).participants.length, 1);
+  await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
+  assert.equal((await service.getState(host.roomId)).participants.length, 2);
 });
 
 test("leaving as the host requires the private host token", async () => {
@@ -143,7 +143,7 @@ test("the room is destroyed after the last participant leaves", async () => {
   const host = await service.createRoom({ displayName: "Alice" });
   const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
 
-  await service.leaveRoom(host.roomId, { participantId: guest.participantId });
+  await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
   assert.ok(db._rooms.has(host.roomId));
 
   await service.leaveRoom(host.roomId, {
@@ -155,7 +155,7 @@ test("the room is destroyed after the last participant leaves", async () => {
     [...db._participants.values()].some((row) => row.room_id === host.roomId),
     false
   );
-  await service.leaveRoom(host.roomId, { participantId: guest.participantId });
+  await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
 });
 
 test("a delayed report from an older syncing tab is ignored", async () => {
@@ -177,7 +177,7 @@ test("a delayed report from an older syncing tab is ignored", async () => {
   assert.equal((await service.getState(host.roomId)).participants[0].state.currentTime, 500);
 });
 
-test("a participant silent for a long stretch drops out of the roster", async () => {
+test("a participant silent for a long stretch remains visible as offline", async () => {
   // A tab that was closed or crashed never says goodbye, so getState drops rows
   // that have not reported for minutes instead of showing them as "offline"
   // forever. The clock is injectable, so this is deterministic.
@@ -197,8 +197,8 @@ test("a participant silent for a long stretch drops out of the roster", async ()
   });
 
   const state = await service.getState(host.roomId);
-  assert.equal(state.participants.length, 1);
-  assert.equal(state.participants[0].participantId, host.participantId);
+  assert.equal(state.participants.length, 2);
+  assert.equal(state.participants.find((p) => p.participantId === guest.participantId).status, "offline");
   assert.notEqual(host.participantId, guest.participantId);
 });
 
@@ -211,6 +211,7 @@ test("joinRoom adds a participant whose state appears in getState", async () => 
 
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: { currentTime: 42, duration: 100, paused: false, url: "https://x/v", adapter: "generic-video" }
   });
 
@@ -228,6 +229,7 @@ test("updateState accepts and echoes a videoKey on the state", async () => {
 
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: {
       currentTime: 5,
       duration: 100,
@@ -288,6 +290,7 @@ test("state carries the coop fields: buffering, skipWait and seekRequest", async
 
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: {
       currentTime: 42,
       duration: 600,
@@ -318,6 +321,7 @@ test("state carries the coop fields: buffering, skipWait and seekRequest", async
   // A member can declare that they are following across a different video page.
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: { currentTime: 42, duration: 600, paused: false, forceSync: true }
   });
   const forced = await service.getState(host.roomId);
@@ -328,6 +332,7 @@ test("state carries the coop fields: buffering, skipWait and seekRequest", async
   // The reporting tab announces itself, and the room keeps the newest tabId.
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: { currentTime: 43, duration: 600, paused: false }
   });
   const withTab = await service.getState(host.roomId);
@@ -342,6 +347,7 @@ test("a malformed seekRequest is dropped, never rejecting the whole report", asy
 
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: {
       currentTime: 7,
       duration: 600,
@@ -366,6 +372,7 @@ test("seekRequest time is clamped to a sane range", async () => {
 
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: { currentTime: 1, duration: 600, paused: true, seekRequest: { id: "r", time: -99 } }
   });
 
@@ -382,6 +389,7 @@ test("getState reports the server clock so clients can extrapolate the host", as
 
   await service.updateState(host.roomId, {
     participantId: guest.participantId,
+    participantToken: guest.participantToken,
     state: { currentTime: 20, duration: 600, paused: false }
   });
 
@@ -403,7 +411,8 @@ test("updateState rejects malformed state payloads", async () => {
   const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
 
   await assert.rejects(
-    () => service.updateState(host.roomId, { participantId: guest.participantId, state: "not-an-object" }),
+    () => service.updateState(host.roomId, { participantId: guest.participantId,
+    participantToken: guest.participantToken, state: "not-an-object" }),
     (error) => error instanceof HttpError && error.status === 400
   );
 
@@ -411,6 +420,7 @@ test("updateState rejects malformed state payloads", async () => {
     () =>
       service.updateState(host.roomId, {
         participantId: guest.participantId,
+    participantToken: guest.participantToken,
         state: { currentTime: "abc", duration: 1, paused: false }
       }),
     (error) => error instanceof HttpError && error.status === 400
@@ -435,19 +445,19 @@ test("overlong descriptive fields are truncated, not rejected", async () => {
 test("unknown room returns 404", async () => {
   const { service } = makeService();
   await assert.rejects(
-    () => service.getState("ZZZZ"),
+    () => service.getState("ZZZZZZ"),
     (error) => error instanceof HttpError && error.status === 404
   );
 });
 
-test("room IDs must be exactly four characters", async () => {
+test("room IDs must be exactly six characters", async () => {
   const { service } = makeService();
   await assert.rejects(
     () => service.getState("ZZZ"),
     (error) => error instanceof HttpError && error.status === 400
   );
   await assert.rejects(
-    () => service.getState("ZZZZZ"),
+    () => service.getState("ZZZZZZZ"),
     (error) => error instanceof HttpError && error.status === 400
   );
 });
@@ -464,4 +474,21 @@ test("number fields are clamped to safe ranges", async () => {
   const me = state.participants[0];
   assert.equal(me.state.currentTime, 0);
   assert.equal(me.state.duration, 60 * 60 * 24);
+});
+
+test("a valid recovery token restores the same room and identity after everyone leaves", async () => {
+  const { service } = makeService();
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+  await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
+  await service.leaveRoom(host.roomId, { participantId: host.participantId, hostToken: host.hostToken });
+
+  const restored = await service.resumeRoom(host.roomId, { recoveryToken: guest.recoveryToken });
+  assert.equal(restored.roomId, host.roomId);
+  assert.equal(restored.participantId, guest.participantId);
+  assert.equal(restored.role, "participant");
+  await assert.rejects(
+    () => service.resumeRoom(host.roomId, { recoveryToken: "wrong" }),
+    (error) => error instanceof HttpError && error.status === 403
+  );
 });
