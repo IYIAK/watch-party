@@ -1580,12 +1580,17 @@
         apiClient.noteServerTime(data.serverTime, startedAt, receivedAt);
         const self = (data.participants || []).find((p) => p.participantId === request.participantId);
         if (self && self.role !== room.role) {
+          // A transfer changes the role on the server before this poll arrives.
+          // Stop the old host immediately; otherwise its next report keeps using
+          // the old host credential and produces a repeated “host token invalid”.
+          if (self.role === "participant" && room.role === "host") deactivate();
           roomStore.save({ ...room, role: self.role, ...(self.role === "participant" ? { hostToken: null } : {}) });
         }
-        if (self && self.role === "host" && (!room.hostToken || room.role !== "host") && room.participantToken) {
+        const currentRoom = roomStore.get();
+        if (self && self.role === "host" && currentRoom && (!currentRoom.hostToken || currentRoom.role !== "host") && currentRoom.participantToken) {
           try {
-            const claimed = await apiClient.claimHost(room.roomId, room.participantId, room.participantToken);
-            roomStore.save({ ...room, role: "host", hostToken: claimed.hostToken });
+            const claimed = await apiClient.claimHost(currentRoom.roomId, currentRoom.participantId, currentRoom.participantToken);
+            roomStore.save({ ...currentRoom, role: "host", hostToken: claimed.hostToken });
           } catch {
             // The server may still be processing a transfer; the next poll retries.
           }
@@ -1687,15 +1692,14 @@
         return;
       }
 
-      const hostVideoSig = String(host.state.videoKey || host.state.url || "");
+      const hostVideoSig = `${String(host.state.videoKey || "")}|${String(host.state.url || "")}`;
       const hostVideoChanged = Boolean(lastHostVideoSig && hostVideoSig && lastHostVideoSig !== hostVideoSig);
       lastHostVideoSig = hostVideoSig;
       if (
         hostVideoChanged &&
         cfg.autoOpenHostVideo &&
         !cfg.forceSync &&
-        host.state.url &&
-        document.visibilityState === "visible"
+        host.state.url
       ) {
         // Use the current tab for an automatic handoff. Browsers often block a
         // timer-driven window.open, while location.assign is reliable; the old
@@ -3453,7 +3457,7 @@
       const connectionBar = connectionState === "offline"
         ? `<div class="wp-connection" role="status"><span>同步连接中断</span><button class="ghost" id="wp-retry">重试</button></div>`
         : "";
-      const canSyncHost = room.role !== "host" && detected && active;
+      const canSyncHost = room.role !== "host" && detected && active && !mismatchHost;
       const followerControls = room.role === "host"
         ? ""
         : `${canSyncHost ? '<div class="row"><button class="ghost" id="wp-jump" style="width:100%">同步房主进度</button></div>' : ""}
@@ -3814,7 +3818,8 @@
         panelUi.setNotice("房主已切换视频，正在打开新视频");
         window.location.assign(host.url);
       } else {
-        window.open(host.url, "_blank");
+        const opened = window.open(host.url, "_blank", "noopener");
+        if (!opened) window.location.assign(host.url);
         panelUi.setNotice("已在新标签打开一起看的视频");
       }
     },

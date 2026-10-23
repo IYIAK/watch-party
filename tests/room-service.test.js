@@ -492,3 +492,31 @@ test("a valid recovery token restores the same room and identity after everyone 
     (error) => error instanceof HttpError && error.status === 403
   );
 });
+
+test("transferring host invalidates the old credential and lets the target claim a fresh one", async () => {
+  const { service } = makeService();
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+
+  await service.transferHost(host.roomId, {
+    hostToken: host.hostToken,
+    targetParticipantId: guest.participantId
+  });
+  await assert.rejects(
+    () => service.updateState(host.roomId, {
+      participantId: host.participantId,
+      hostToken: host.hostToken,
+      state: { currentTime: 1, duration: 10, paused: true }
+    }),
+    (error) => error instanceof HttpError && error.status === 403
+  );
+
+  const claimed = await service.claimHost(host.roomId, {
+    participantId: guest.participantId,
+    participantToken: guest.participantToken
+  });
+  assert.ok(claimed.hostToken);
+  const state = await service.getState(host.roomId);
+  assert.equal(state.hostParticipantId, guest.participantId);
+  assert.equal(state.participants.find((p) => p.participantId === guest.participantId).role, "host");
+});

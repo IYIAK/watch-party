@@ -379,7 +379,10 @@ export function createRoomService(db, options = {}) {
     await db.prepare("UPDATE participants SET role = 'host', inactive_reason = NULL WHERE id = ? AND room_id = ?").bind(targetId, cleanRoomId).run();
     await db.prepare("UPDATE participant_recoveries SET role = 'participant', updated_at = ? WHERE room_id = ? AND role = 'host'").bind(timestamp, cleanRoomId).run();
     await db.prepare("UPDATE participant_recoveries SET role = 'host', updated_at = ? WHERE room_id = ? AND participant_id = ?").bind(timestamp, cleanRoomId, targetId).run();
-    await db.prepare("UPDATE rooms SET host_participant_id = ?, updated_at = ? WHERE id = ?").bind(targetId, timestamp, cleanRoomId).run();
+    // Invalidate the old host credential immediately. The new host claims a
+    // fresh credential with its participant token on the next state poll; this
+    // closes the window where the former host could keep reporting as host.
+    await db.prepare("UPDATE rooms SET host_participant_id = ?, host_token_hash = NULL, updated_at = ? WHERE id = ?").bind(targetId, timestamp, cleanRoomId).run();
     return { ok: true, hostParticipantId: targetId };
   }
 
