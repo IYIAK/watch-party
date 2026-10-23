@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      1.0.2
+// @version      1.0.3
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -4000,8 +4000,11 @@
       if (!window.confirm("确定把房主转让给这位成员吗？")) return;
       try {
         await apiClient.transferHost(room.roomId, room.hostToken, targetParticipantId);
+        // The former host remains a member and should keep this tab as the
+        // selected playback tab. The new host still owns authority; this tab
+        // follows that host through the normal member path.
         roomStore.save({ ...room, role: "participant", hostToken: null });
-        syncEngine.deactivate();
+        await syncEngine.activate();
         await syncEngine.fetchNow();
         panelUi.render();
       } catch (err) {
