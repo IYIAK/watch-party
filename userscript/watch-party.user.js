@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      1.0.3
+// @version      1.0.4
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -1599,6 +1599,7 @@
           }
         }
         lastRoomState = data;
+        if (maybeAutoOpenHostVideo(data)) return;
         // Someone just joined: push a fresh position immediately instead of
         // letting them align to a stale one (and possibly call us offline).
         // Someone just joined: push a fresh position immediately instead of
@@ -1695,23 +1696,6 @@
         return;
       }
 
-      const hostVideoSig = `${String(host.state.videoKey || "")}|${String(host.state.url || "")}`;
-      const hostVideoChanged = Boolean(lastHostVideoSig && hostVideoSig && lastHostVideoSig !== hostVideoSig);
-      lastHostVideoSig = hostVideoSig;
-      if (
-        hostVideoChanged &&
-        cfg.autoOpenHostVideo &&
-        !cfg.forceSync &&
-        host.state.url
-      ) {
-        // Use the current tab for an automatic handoff. Browsers often block a
-        // timer-driven window.open, while location.assign is reliable; the old
-        // video is paused before navigation and the handoff token lets this tab
-        // resume syncing after the new page loads.
-        onHostVideoChange(host.state);
-        return;
-      }
-
       const local = localState();
       if (!local) {
         // A page without a video still needs the room's jump affordance. There
@@ -1804,6 +1788,24 @@
       if (cfg.autoFollowProgress && needsAlign(target, local.currentTime, CONFIG.driftThresholdSec, protectedSeek)) {
         seekTo(target);
       }
+    }
+
+    // Detect a host URL change before any local-video checks. A member may be on
+    // a page without a player, or the host may briefly publish a state without a
+    // currentTime while a SPA replaces its player. Neither case should prevent
+    // automatic navigation when the host has changed videos.
+    function maybeAutoOpenHostVideo(roomState) {
+      const room = roomStore.get();
+      if (!room || room.role === "host") return false;
+      const cfg = settings.get();
+      const host = hostEntry(roomState);
+      if (!host || !host.state || !host.state.url) return false;
+      const sig = `${String(host.state.videoKey || "")}|${String(host.state.url || "")}`;
+      const changed = Boolean(lastHostVideoSig && lastHostVideoSig !== sig);
+      lastHostVideoSig = sig;
+      if (!changed || !cfg.autoOpenHostVideo || cfg.forceSync) return false;
+      onHostVideoChange(host.state);
+      return true;
     }
 
     // ---- co-op: waiting on stalls, and the host's "jump us here" decisions ----
@@ -3873,6 +3875,9 @@
         panelUi.setNotice("房主已切换视频，正在打开新视频");
         window.location.assign(host.url);
       } else {
+        // releaseForHandoff clears this tab's sync ownership. Re-render now so
+        // the original panel immediately explains that it can be reactivated.
+        panelUi.render();
         const opened = window.open(host.url, "_blank", "noopener");
         panelUi.setNotice(opened ? "已在新标签打开一起看的视频" : "浏览器阻止了新标签页，请允许弹窗后重试", false, opened ? "info" : "warn", true);
       }
