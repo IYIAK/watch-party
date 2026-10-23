@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      1.0.5
+// @version      1.0.6
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -3881,9 +3881,9 @@
         panelUi.setNotice("房主已切换视频，正在打开新视频");
         window.location.assign(host.url);
       } else {
-        // A manual jump uses this same tab. The handoff marker lets the loaded
-        // target page become the syncing tab automatically.
-        window.location.assign(host.url);
+        // A manual jump opens a new tab. The original tab remains passive and
+        // keeps the “当前标签页未在同步” action available.
+        window.open(host.url, "_blank", "noopener");
       }
     },
     // Each step of the flow logs, so a "click did nothing" report can be pinned
