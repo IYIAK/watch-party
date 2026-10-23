@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      1.0.1
+// @version      1.0.2
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -1583,7 +1583,10 @@
           // A transfer changes the role on the server before this poll arrives.
           // Stop the old host immediately; otherwise its next report keeps using
           // the old host credential and produces a repeated “host token invalid”.
-          if (self.role === "participant" && room.role === "host") deactivate();
+          if (self.role === "participant" && room.role === "host") {
+            deactivate();
+            startPassivePoll();
+          }
           roomStore.save({ ...room, role: self.role, ...(self.role === "participant" ? { hostToken: null } : {}) });
         }
         const currentRoom = roomStore.get();
@@ -2093,12 +2096,26 @@
         activate();
         return;
       }
-      if (syncOwner.takeHandoff(room.roomId, location.href)) {
+      // GM storage events can arrive just after the new page starts. Retry the
+      // one-shot handoff briefly before settling into passive mode.
+      const takeHandoff = () => syncOwner.takeHandoff(room.roomId, location.href);
+      if (takeHandoff()) {
         activate();
         return;
       }
-      startPassivePoll();
-      onUpdate(lastRoomState);
+      let handoffAttempts = 0;
+      const handoffTimer = setInterval(() => {
+        if (takeHandoff()) {
+          clearInterval(handoffTimer);
+          activate();
+          return;
+        }
+        if (++handoffAttempts >= 10) {
+          clearInterval(handoffTimer);
+          startPassivePoll();
+          onUpdate(lastRoomState);
+        }
+      }, 250);
     }
 
     // 「跳转到一起看的视频」: hand the job to the tab we are about to open for the
@@ -2195,6 +2212,7 @@
       releaseForHandoff,
       leaveRoom,
       deactivate,
+      startPassivePoll,
       // "This tab is the one that syncs" — the panel uses it to decide between
       // the normal view and the 「同步当前视频」 prompt.
       isActive: () => running,
@@ -2605,6 +2623,43 @@
          Fullscreen keeps only the bubble — no panel, no pill, no button. */
       .wp-fs #wp-panel, .wp-fs #wp-pill, .wp-fs #wp-fab, .wp-fs #wp-update { display: none; }
       .wp-fs #wp-toast { position: fixed; top: 16px; right: 16px; bottom: auto; }
+
+      /* ---- unified panel system ---- */
+      #wp-panel { width: 332px; border-radius: 22px; }
+      #wp-body { padding: 18px; }
+      #wp-panel .wp-panel-head { min-height: 38px; margin-bottom: 3px; }
+      #wp-panel .wp-panel-title { font-size: 17px; letter-spacing: -.15px; }
+      #wp-panel .wp-panel-head .wp-h-actions { gap: 8px; }
+      #wp-panel .wp-panel-head .wp-h-actions > button,
+      #wp-panel button.wp-icon-button { height: 36px !important; min-height: 36px !important; }
+      #wp-panel button.wp-icon-button { width: 36px; border-radius: 12px; }
+      #wp-panel button.wp-icon-button svg { width: 16px; height: 16px; }
+      #wp-panel #wp-copy { padding: 7px 13px !important; border-radius: 12px; font-size: 12px !important; }
+      #wp-panel .wp-sub { margin: 2px 0 15px; font-size: 12.5px; color: #68748a; }
+      #wp-panel .wp-idle-form { gap: 11px; }
+      #wp-panel input[type="text"], #wp-panel input:not([type]) { min-height: 42px; padding: 10px 13px; border-radius: 13px; }
+      #wp-panel button.action, #wp-panel button.ghost { min-height: 40px; border-radius: 12px; }
+      #wp-panel button.action { box-shadow: 0 7px 16px rgba(43,108,255,.20), inset 0 1px 0 rgba(255,255,255,.30); }
+      #wp-panel button.ghost { background: #f6f8fc; border-color: #e1e7f0; color: #536078; }
+      #wp-panel button.ghost:hover { background: #edf2fa; border-color: #d5deeb; color: #263247; }
+      #wp-panel .wp-idle-divider { margin: 2px 0; color: #9ba6b7; }
+      #wp-panel .wp-idle-resume button { min-height: 38px; }
+      #wp-list { margin: 9px -8px 4px; padding: 0 4px; max-height: 210px; }
+      .wp-p { margin: 2px 0; padding: 9px 8px; border-top: 0; border-radius: 12px; }
+      .wp-p:hover { background: #f3f6fc; }
+      .wp-p + .wp-p { border-top: 1px solid #edf0f5; }
+      .wp-p:hover + .wp-p, .wp-p + .wp-p:hover { border-top-color: transparent; }
+      .wp-dot { width: 8px; height: 8px; }
+      .wp-time { color: #6e788a; }
+      .wp-host-tag { border-radius: 7px; padding: 2px 7px; }
+      .wp-transfer { background: #e9f0ff; color: #2b6cff; }
+      #wp-standby, #wp-mismatch-bar, #wp-seek-req, #wp-wait-bar { border-radius: 16px; padding: 12px; margin: 10px 0 12px; box-shadow: none; }
+      #wp-standby button, #wp-mismatch-bar button { border-radius: 12px; min-height: 40px; }
+      #wp-panel .wp-toggle { min-height: 28px; margin: 10px 0; gap: 10px; }
+      #wp-panel .wp-toggle .wp-hint { color: #7c8798; }
+      #wp-panel #wp-leave { margin-top: 14px; min-height: 42px; border-radius: 13px; background: #fff7f5; border-color: #ffd9d1; }
+      #wp-panel #wp-leave:hover { background: #ffefeb; }
+      #wp-panel .wp-settings-row { min-height: 44px; padding: 9px 0; }
     `;
     // Styles are injected lazily, so a domain that has not been matched yet
     // never touches the page — not even with a <style> tag.
@@ -3408,7 +3463,7 @@
       // crashed — but *not* merely backgrounded, which is why that threshold is
       // minutes).
       const ownerTab = active ? null : handlers.ownerTabId();
-      const standbyBlock = active
+      const standbyBlock = active || ownerTab
         ? ""
         : `<div id="wp-standby">${
             !ownerTab
@@ -3819,8 +3874,7 @@
         window.location.assign(host.url);
       } else {
         const opened = window.open(host.url, "_blank", "noopener");
-        if (!opened) window.location.assign(host.url);
-        panelUi.setNotice("已在新标签打开一起看的视频");
+        panelUi.setNotice(opened ? "已在新标签打开一起看的视频" : "浏览器阻止了新标签页，请允许弹窗后重试", false, opened ? "info" : "warn", true);
       }
     },
     // Each step of the flow logs, so a "click did nothing" report can be pinned
