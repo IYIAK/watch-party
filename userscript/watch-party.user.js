@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      1.0.6
+// @version      1.0.7
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -1353,6 +1353,7 @@
     let mismatchHost = null; // host state when local video differs, else null
     let mismatchVotes = { same: 0, diff: 0 }; // hysteresis for the mismatch verdict
     let lastHostVideoSig = "";
+    let lastAutoOpenedHostSig = "";
     // Co-op state: a member's pending "jump us here" ask, the requests the host
     // already answered, who the room is currently waiting for, and the host's
     // "stop waiting" override.
@@ -1598,8 +1599,9 @@
             // The server may still be processing a transfer; the next poll retries.
           }
         }
+        const hadRoomState = Boolean(lastRoomState);
         lastRoomState = data;
-        if (maybeAutoOpenHostVideo(data)) return;
+        if (maybeAutoOpenHostVideo(data, hadRoomState)) return;
         // Someone just joined: push a fresh position immediately instead of
         // letting them align to a stale one (and possibly call us offline).
         // Someone just joined: push a fresh position immediately instead of
@@ -1794,7 +1796,7 @@
     // a page without a player, or the host may briefly publish a state without a
     // currentTime while a SPA replaces its player. Neither case should prevent
     // automatic navigation when the host has changed videos.
-    function maybeAutoOpenHostVideo(roomState) {
+    function maybeAutoOpenHostVideo(roomState, hadRoomState) {
       const room = roomStore.get();
       if (!room || room.role === "host") return false;
       const cfg = settings.get();
@@ -1809,7 +1811,15 @@
       ].map((value) => String(value || "")).join("|");
       const changed = Boolean(lastHostVideoSig && lastHostVideoSig !== sig);
       lastHostVideoSig = sig;
-      if (!changed || !cfg.autoOpenHostVideo || cfg.forceSync) return false;
+      // The first room response establishes the baseline. After that, use the
+      // same video comparison as the mismatch panel. This keeps the automatic
+      // action and the visible warning from disagreeing when a player changes
+      // URL or identity between two polls.
+      if (!hadRoomState || !cfg.autoOpenHostVideo) return false;
+      const local = localState();
+      if (local && videoIdentity.isSameVideo(local, host.state)) return false;
+      if (!changed || lastAutoOpenedHostSig === sig) return false;
+      lastAutoOpenedHostSig = sig;
       onHostVideoChange(host.state);
       return true;
     }
@@ -2149,6 +2159,7 @@
       handledRequestIds = new Set();
       waitingFor = null;
       lastHostVideoSig = "";
+      lastAutoOpenedHostSig = "";
     }
 
     function deactivate() {
