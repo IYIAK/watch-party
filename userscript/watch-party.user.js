@@ -2337,7 +2337,7 @@
       #wp-panel button.wp-icon-button { width: 32px; height: 32px; display: grid; place-items: center; padding: 0 !important;
         border-radius: 10px; }
       #wp-panel button.wp-icon-button svg { display: block; width: 14px; height: 14px; }
-      #wp-panel .wp-sub { color: #5b6472; font-size: 11.5px; margin: 2px 0 12px; }
+      #wp-panel .wp-sub { color: #657085; font-size: 12px; line-height: 1.5; margin: 1px 0 13px; }
       #wp-panel .wp-inline-notice { margin: 0 0 10px; padding: 8px 10px;
         border: 1px solid rgba(43,108,255,.22); border-radius: 10px;
         color: #2c4bbf; background: rgba(43,108,255,.07); font-size: 11.5px; }
@@ -2345,9 +2345,17 @@
         border-color: rgba(217,119,6,.28); background: rgba(245,158,11,.12); }
       #wp-panel .wp-inline-notice.tone-error { color: #b42318;
         border-color: rgba(220,38,38,.30); background: #fff5f5; }
-      #wp-panel .wp-idle-form { display: flex; flex-direction: column; gap: 10px; }
+      #wp-panel .wp-idle-form { display: flex; flex-direction: column; gap: 9px; }
       #wp-panel .wp-idle-form .row { margin: 0; }
       #wp-panel .wp-idle-form .wp-input-error { margin: -5px 0 -2px; }
+      #wp-panel .wp-idle-create { display: flex; flex-direction: column; gap: 9px; }
+      #wp-panel .wp-idle-divider { display: flex; align-items: center; gap: 9px; margin: 1px 0; color: #a3adbc; font-size: 10.5px; }
+      #wp-panel .wp-idle-divider::before, #wp-panel .wp-idle-divider::after { content: ""; height: 1px; flex: 1 1 auto; background: #e7ebf2; }
+      #wp-panel .wp-idle-join { display: flex; align-items: center; gap: 8px; }
+      #wp-panel .wp-idle-join input { min-width: 0; }
+      #wp-panel .wp-idle-join button { min-width: 52px; }
+      #wp-panel .wp-idle-resume { margin-top: 1px; }
+      #wp-panel .wp-idle-resume button { width: 100%; color: #657085; background: #f8f9fc; border-color: #e5eaf2; }
       .wp-connection { display: flex; align-items: center; justify-content: space-between; gap: 8px;
         margin: 7px 0 9px; padding: 7px 9px; border-radius: 9px; font-size: 11.5px;
         color: #9a3412; background: #fff7ed; border: 1px solid rgba(234,88,12,.18); }
@@ -2428,6 +2436,7 @@
         -webkit-box-shadow: 0 0 0 1000px #f5f7fb inset !important;
         caret-color: #1b2130; }
       #wp-panel input::placeholder { color: #9aa4b5; }
+      #wp-panel input.wp-room-code-input::placeholder { color: #b4bdca; }
       #wp-panel input[type="text"]:focus, #wp-panel input:not([type]):focus {
         outline: none; border-color: #2b6cff; background: #fff;
         box-shadow: 0 0 0 3px rgba(43,108,255,.16); }
@@ -2471,6 +2480,12 @@
         transition: background .15s; }
       .wp-p:first-child { border-top: none; }
       .wp-p:hover { background: rgba(43,108,255,.05); }
+      .wp-p .wp-time { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+      .wp-transfer { display: none; align-items: center; justify-content: center; padding: 3px 7px;
+        border: 0; border-radius: 6px; background: rgba(43,108,255,.10); color: #2b6cff;
+        font: inherit; font-size: 10.5px; line-height: 1.25; cursor: pointer; }
+      .wp-transfer:hover { background: rgba(43,108,255,.17); color: #1f5ae0; }
+      .wp-p:hover .wp-transfer, .wp-p:focus-within .wp-transfer { display: inline-flex; }
       .wp-dot { width: 7px; height: 7px; border-radius: 50%; }
       .wp-dot.fresh { background: #22c07a; box-shadow: 0 0 7px rgba(34,192,122,.55); }
       .wp-dot.stale { background: #c3c9d4; }
@@ -2512,20 +2527,21 @@
         border-radius: 12px; padding: 10px; margin: 8px 0 10px; font-size: 12px; color: #8a5a08; }
       #wp-wait-bar button { margin-top: 8px; width: 100%; }
 
-      /* ---- toggles (custom checkbox) ---- */
+      /* ---- toggles ---- */
       .wp-toggle { position: relative; display: flex; align-items: center; gap: 9px;
         margin: 9px 0; font-size: 12.5px; color: #3f4859; cursor: pointer; }
       .wp-toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
-      .wp-toggle .wp-box { position: relative; flex: 0 0 17px; width: 17px; height: 17px;
-        border-radius: 5px; background: #fff;
-        border: 1.5px solid #c9d1dd; transition: background .15s, border-color .15s; }
+      .wp-toggle .wp-box { position: relative; flex: 0 0 31px; width: 31px; height: 18px;
+        border-radius: 99px; background: #d9e0ea; border: 1px solid #cbd4e0;
+        transition: background .15s, border-color .15s, box-shadow .15s; }
+      .wp-toggle .wp-box::after { content: ""; position: absolute; left: 2px; top: 2px;
+        width: 12px; height: 12px; border-radius: 50%; background: #fff;
+        box-shadow: 0 1px 3px rgba(15,23,42,.18); transition: transform .15s; }
       .wp-toggle:hover .wp-box { border-color: #a7b2c2; }
       .wp-toggle input:checked + .wp-box {
         background: linear-gradient(150deg, #6d8bff, #2b6cff); border-color: transparent;
-        box-shadow: 0 3px 10px rgba(43,108,255,.32); }
-      .wp-toggle input:checked + .wp-box::after { content: "\\2713"; position: absolute;
-        inset: 0; display: flex; align-items: center; justify-content: center;
-        color: #fff; font-size: 12px; font-weight: 700; line-height: 1; }
+        box-shadow: 0 3px 10px rgba(43,108,255,.25); }
+      .wp-toggle input:checked + .wp-box::after { transform: translateX(13px); }
       .wp-toggle input:focus-visible + .wp-box { outline: 2px solid rgba(43,108,255,.55);
         outline-offset: 2px; }
       .wp-toggle .wp-hint { color: #6b7280; font-size: 11px; margin-left: auto; }
@@ -3265,16 +3281,19 @@
         <div class="wp-sub">创建房间或输入房间码，和朋友同步进度</div>
         ${inlineNoticeMarkup()}
         <div class="wp-idle-form">
-          <div class="row"><input id="wp-name" placeholder="你的昵称" value="${escapeHtml(displayNameDraft)}" maxlength="20" autocomplete="off" aria-describedby="wp-name-error"></div>
-          <div id="wp-name-error" class="wp-input-error" role="alert" hidden>请输入昵称</div>
-          <div class="row">
-            <button class="action" id="wp-create" style="width:100%">创建房间</button>
+          <div class="wp-idle-create">
+            <div class="row"><input id="wp-name" placeholder="你的昵称" value="${escapeHtml(displayNameDraft)}" maxlength="20" autocomplete="off" aria-describedby="wp-name-error"></div>
+            <div class="row">
+              <button class="action" id="wp-create" style="width:100%">创建房间</button>
+            </div>
           </div>
-          <div class="row">
-            <input id="wp-join-code" placeholder="房间码" maxlength="6" minlength="6" style="text-transform:uppercase">
+          <div id="wp-name-error" class="wp-input-error" role="alert" hidden>请输入昵称</div>
+          <div class="wp-idle-divider" aria-hidden="true"><span>或加入已有房间</span></div>
+          <div class="wp-idle-join">
+            <input class="wp-room-code-input" id="wp-join-code" placeholder="房间码" maxlength="6" minlength="6" style="text-transform:uppercase">
             <button class="ghost" id="wp-join">加入</button>
           </div>
-          ${lastRoom && lastRoom.recoveryToken ? `<div class="row"><button class="ghost" id="wp-resume" style="width:100%">进入上次的房间（${escapeHtml(lastRoom.roomId || "") }）</button></div>` : ""}
+          ${lastRoom && lastRoom.recoveryToken ? `<div class="wp-idle-resume"><button class="ghost" id="wp-resume">进入上次的房间（${escapeHtml(lastRoom.roomId || "") }）</button></div>` : ""}
         </div>
       `;
       const nameInput = body.querySelector("#wp-name");
@@ -3365,7 +3384,7 @@
               ? '<span class="wp-mismatch-tag">不在同一视频</span>'
               : "";
           const transfer = room.role === "host" && p.role !== "host" && p.status === "active"
-            ? `<button class="ghost wp-transfer" data-participant="${escapeHtml(p.participantId)}">转让</button>` : "";
+            ? `<button class="wp-transfer" data-participant="${escapeHtml(p.participantId)}">转让</button>` : "";
           const claim = room.role !== "host" && p.role === "host" && p.status !== "active"
             ? `<button class="ghost wp-claim-host">成为房主</button>` : "";
           return `<div class="wp-p">
