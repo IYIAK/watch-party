@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      1.0.4
+// @version      1.0.5
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -1800,7 +1800,13 @@
       const cfg = settings.get();
       const host = hostEntry(roomState);
       if (!host || !host.state || !host.state.url) return false;
-      const sig = `${String(host.state.videoKey || "")}|${String(host.state.url || "")}`;
+      // Some players keep the same URL while changing the playlist item. Include
+      // the player identity and metadata so the change is still observable.
+      const sig = [
+        host.state.videoKey,
+        host.state.url,
+        host.state.source
+      ].map((value) => String(value || "")).join("|");
       const changed = Boolean(lastHostVideoSig && lastHostVideoSig !== sig);
       lastHostVideoSig = sig;
       if (!changed || !cfg.autoOpenHostVideo || cfg.forceSync) return false;
@@ -3465,7 +3471,7 @@
       // crashed — but *not* merely backgrounded, which is why that threshold is
       // minutes).
       const ownerTab = active ? null : handlers.ownerTabId();
-      const standbyBlock = active || ownerTab
+      const standbyBlock = active
         ? ""
         : `<div id="wp-standby">${
             !ownerTab
@@ -3875,11 +3881,9 @@
         panelUi.setNotice("房主已切换视频，正在打开新视频");
         window.location.assign(host.url);
       } else {
-        // releaseForHandoff clears this tab's sync ownership. Re-render now so
-        // the original panel immediately explains that it can be reactivated.
-        panelUi.render();
-        const opened = window.open(host.url, "_blank", "noopener");
-        panelUi.setNotice(opened ? "已在新标签打开一起看的视频" : "浏览器阻止了新标签页，请允许弹窗后重试", false, opened ? "info" : "warn", true);
+        // A manual jump uses this same tab. The handoff marker lets the loaded
+        // target page become the syncing tab automatically.
+        window.location.assign(host.url);
       }
     },
     // Each step of the flow logs, so a "click did nothing" report can be pinned
