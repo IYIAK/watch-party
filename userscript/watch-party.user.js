@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      2.3.12
+// @version      2.3.13
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -395,33 +395,36 @@
   // many copies of the panel were mounted at the time — that last one is the
   // question we cannot answer any other way.
   const diagLog = (() => {
-    const entries = [];
+    const pending = [];
     let dirty = false;
     let flushTimer = null;
-    let loaded = false;
     // Filled in once `syncOwner` exists; a diagnostic written before then simply
     // carries empty ids instead of failing.
     let identity = () => ({ tab: "", inst: "" });
 
-    function trim() {
-      while (entries.length > CONFIG.diagnosticLimit) entries.shift();
+    function trim(list) {
+      while (list.length > CONFIG.diagnosticLimit) list.shift();
+      return list;
     }
 
-    function loadStored() {
-      if (loaded) return;
-      loaded = true;
+    function readStored() {
+      const out = [];
       try {
         const stored = storage.get(CONFIG.diagnosticKey, []);
-        if (!Array.isArray(stored)) return;
+        if (!Array.isArray(stored)) return out;
         for (const entry of stored) {
           if (entry && typeof entry === "object" && typeof entry.msg === "string") {
-            entries.push(entry);
+            out.push(entry);
           }
         }
-        trim();
       } catch {
         /* a corrupt buffer must not stop the page from starting */
       }
+      return trim(out);
+    }
+
+    function mergedEntries() {
+      return trim(readStored().concat(pending));
     }
 
     function mountedCopies() {
@@ -433,14 +436,13 @@
     }
 
     function record(args) {
-      loadStored();
       const [first, ...rest] = args;
       let ids = { tab: "", inst: "" };
       try { ids = identity() || ids; } catch { /* ignore */ }
       let data = null;
       if (rest.length === 1) data = rest[0];
       else if (rest.length > 1) data = rest;
-      entries.push({
+      pending.push({
         t: new Date().toISOString(),
         tab: String(ids.tab || ""),
         inst: String(ids.inst || ""),
@@ -450,7 +452,7 @@
         msg: String(first == null ? "" : first),
         data
       });
-      trim();
+      trim(pending);
       dirty = true;
       requestFlush();
     }
@@ -459,7 +461,9 @@
       if (!dirty) return;
       dirty = false;
       try {
-        storage.set(CONFIG.diagnosticKey, entries);
+        const merged = mergedEntries();
+        storage.set(CONFIG.diagnosticKey, merged);
+        pending.length = 0;
       } catch {
         /* quota / privacy mode: the console copy is still there */
       }
@@ -487,8 +491,7 @@
     }
 
     function text() {
-      loadStored();
-      return entries.map((entry) => {
+      return mergedEntries().map((entry) => {
         const stamp = String(entry.t || "").replace("T", " ").replace("Z", "");
         const who = `${entry.tab || "?"}/${entry.inst || "?"}`;
         const data = entry.data == null ? "" : " " + (() => {
@@ -499,9 +502,13 @@
     }
 
     function clear() {
-      entries.length = 0;
-      dirty = true;
-      flush();
+      pending.length = 0;
+      dirty = false;
+      try {
+        storage.set(CONFIG.diagnosticKey, []);
+      } catch {
+        /* ignore */
+      }
     }
 
     return {
@@ -509,10 +516,7 @@
       text,
       clear,
       flush,
-      count: () => {
-        loadStored();
-        return entries.length;
-      },
+      count: () => mergedEntries().length,
       setIdentity(fn) {
         if (typeof fn === "function") identity = fn;
       }
@@ -2923,6 +2927,12 @@
         // learn that a closed tab's last report was lost.
         checkOwnerStillThere().catch(() => {});
       }, CONFIG.fetchIntervalIdleMs);
+      if (!visibilityHandler) {
+        visibilityHandler = () => {
+          if (document.visibilityState === "visible") fetchNow().catch(() => {});
+        };
+        document.addEventListener("visibilitychange", visibilityHandler);
+      }
       checkOwnerStillThere().catch(() => {});
     }
 
@@ -3558,6 +3568,18 @@
         });
         return false;
       }
+      if (!ownsSync(room)) {
+        const ownerTabId = syncOwner.ownerOf(room.roomId);
+        const visibility = (() => { try { return document.visibilityState; } catch { return "?"; } })();
+        const canFallback = (!ownerTabId || syncOwner.looksAbandoned()) && visibility === "visible";
+        if (!canFallback) {
+          diagnostic("自动跳转跳过：当前标签页未在同步", {
+            ownerTabId: ownerTabId || "",
+            visibility
+          });
+          return false;
+        }
+      }
       lastAutoOpenedHostSig = sig;
       diagnostic("触发自动跳转", {
         url: host.state.url,
@@ -3734,7 +3756,7 @@
     // the last known roster) and dropped the heartbeat to 30s — which starved the
     // members too. Tried on 2026-11-03, reverted the same evening.
     function canLongPoll(room) {
-      return Boolean(CONFIG.useLongPoll) && !longPollUnsupported && Boolean(room) && room.role !== "host";
+      return Boolean(CONFIG.useLongPoll) && !longPollUnsupported && ownsSync(room) && room.role !== "host";
     }
 
     function fetchDelayContext() {
