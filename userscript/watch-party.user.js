@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      2.3.13
+// @version      2.3.14
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -381,6 +381,49 @@
       return { ok: Boolean(ok), method: "exec" };
     } catch {
       return { ok: false, method: "exec" };
+    }
+  }
+
+  // A readable local filename for an exported diagnostic trace:
+  // watch-party-diag-YYYYMMDD-HHmmss.txt (local time, so it matches the clock
+  // in the panel and sorts chronologically in a downloads folder).
+  function diagnosticFileName(when = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const d = when instanceof Date && !Number.isNaN(when.getTime()) ? when : new Date();
+    return `watch-party-diag-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(
+      d.getHours()
+    )}${pad(d.getMinutes())}${pad(d.getSeconds())}.txt`;
+  }
+
+  // Save text as a file the user can hand to a developer. Unlike copyText this
+  // never touches the clipboard: a diagnostic trace is a file attachment, not a
+  // snippet to paste. Module level (like copyText) so tests can execute it
+  // without booting the panel, and it returns how it went so the caller can
+  // tell the user the truth.
+  function downloadTextFile(text, filename) {
+    const value = String(text == null ? "" : text);
+    if (!value) return { ok: false, method: "empty" };
+    try {
+      const blob = new Blob([value], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = String(filename || "download.txt");
+      anchor.style.display = "none";
+      (document.body || document.documentElement).appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      // Give the browser a moment to start the download before the URL dies.
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          /* ignore */
+        }
+      }, 1000);
+      return { ok: true, method: "blob" };
+    } catch {
+      return { ok: false, method: "blob" };
     }
   }
 
@@ -6394,7 +6437,7 @@
             diagCount ? `已记录 ${diagCount} 条` : "还没有记录"
           }</span></span>
           <span class="wp-settings-control wp-settings-actions">
-            <button class="ghost" id="wp-copy-diag" ${diagCount ? "" : "disabled"}>复制</button>
+            <button class="ghost" id="wp-export-diag" ${diagCount ? "" : "disabled"}>导出</button>
             <button class="ghost" id="wp-clear-diag" ${diagCount ? "" : "disabled"}>清空</button>
           </span>
         </div>
@@ -6434,29 +6477,27 @@
       // they are a support tool, not something a normal user should have to see.
       // "复制" is the one that matters — it lets somebody hand us a real trace days
       // after an intermittent bug, without having had devtools open at the time.
-      const copyDiag = body.querySelector("#wp-copy-diag");
-      if (copyDiag) {
-        copyDiag.addEventListener("click", () => {
+      // "导出" is the one that matters — it writes the whole trace to a text
+      // file so somebody can hand us a real trace days after an intermittent
+      // bug, without having had devtools open at the time. It deliberately
+      // does not copy to the clipboard.
+      const exportDiag = body.querySelector("#wp-export-diag");
+      if (exportDiag) {
+        exportDiag.addEventListener("click", () => {
           const count = diagLog.count();
           if (!count) {
             setNotice("还没有诊断日志");
             return;
           }
           const text = diagLog.text();
-          const result = copyText(text);
+          const filename = diagnosticFileName();
+          const result = downloadTextFile(text, filename);
           if (result.ok) {
-            setNotice(`已复制 ${count} 条诊断日志，粘贴发给开发者即可`);
+            setNotice(`已导出 ${count} 条诊断日志：${filename}`);
             return;
           }
-          // Last resort: a prompt is selectable even when every clipboard channel
-          // is blocked, so the trace is never trapped inside the script.
-          diagnostic("诊断日志复制失败", { method: result.method, count });
-          setNotice("自动复制失败，已弹出文本框，请手动全选复制", false, "warn");
-          try {
-            window.prompt(`复制下面的 ${count} 条诊断日志（全选后 Ctrl+C）`, text);
-          } catch {
-            /* nothing else to try */
-          }
+          diagnostic("诊断日志导出失败", { method: result.method, count });
+          setNotice("诊断日志导出失败，请重试", false, "warn");
         });
       }
       const clearDiag = body.querySelector("#wp-clear-diag");
