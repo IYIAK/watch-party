@@ -1,0 +1,16 @@
+{
+  "name": "watch-party-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted sync backend for the watch-party userscript (replaces Cloudflare Worker + D1)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.5.0"
+  }
+}

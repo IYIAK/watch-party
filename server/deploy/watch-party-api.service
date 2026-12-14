@@ -1,0 +1,44 @@
+# /etc/systemd/system/watch-party-api.service
+#
+# Install:
+#   sudo cp server/deploy/watch-party-api.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now watch-party-api
+#   journalctl -u watch-party-api -f
+#
+# The service runs as an unprivileged user and only binds loopback, so nobody
+# can reach it from outside without going through Caddy on 443.
+
+[Unit]
+Description=Watch Party sync API
+Documentation=https://github.com/IYIAK/watch-party
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=watchparty
+Group=watchparty
+WorkingDirectory=/opt/watch-party/server
+EnvironmentFile=/etc/watch-party/api.env
+ExecStart=/usr/bin/node src/main.js
+Restart=always
+RestartSec=3
+# systemd's default stop is SIGTERM, which the process handles by closing the
+# database cleanly (checkpointing the WAL) before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+# Hardening: the process needs nothing outside its own data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/watch-party
+
+[Install]
+WantedBy=multi-user.target

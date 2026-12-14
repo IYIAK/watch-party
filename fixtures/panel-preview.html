@@ -97,6 +97,23 @@
               adapter: "iframe-video",
               videoKey: "url:www.agedm.org/play/123"
             }
+          },
+          // Left explicitly: the server keeps the row and its last state, which is
+          // exactly the case where 「已离开」 used to be shown next to
+          // 「不在同一视频」 and a live-looking timestamp.
+          {
+            participantId: "p_guest_demo_0004",
+            displayName: "小南",
+            role: "participant",
+            status: "left",
+            updatedAt: new Date(Date.now() - 20000).toISOString(),
+            state: {
+              currentTime: 1341, duration: 4320, paused: true, rate: 2,
+              url: "https://www.agedm.org/play/999",
+              title: "另一个视频",
+              adapter: "iframe-video",
+              videoKey: "url:www.agedm.org/play/999"
+            }
           }
         ]
       };

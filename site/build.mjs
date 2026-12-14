@@ -57,9 +57,20 @@ const usingRealConfig = configName === "config.json";
 
 const PLACEHOLDER_HOST = "your-worker.example.workers.dev";
 const PLACEHOLDER_SITE = "your-site.example.com";
-const apiHost = String(config.apiHost || PLACEHOLDER_HOST)
+// Two shapes are supported: a bare hostname (Cloudflare Worker, https assumed)
+// and a full URL (self-hosted backend addressed as http://<ip>:<port>). The
+// full URL is used verbatim by the userscript; @connect still needs the bare
+// host, so the port and path are stripped for that one.
+const configuredApiUrl = String(config.apiUrl || "").trim().replace(/\/+$/, "");
+const apiUrl =
+  configuredApiUrl ||
+  `https://${String(config.apiHost || PLACEHOLDER_HOST)
+    .replace(/^https?:\/\//, "")
+    .replace(/\/$/, "")}`;
+const apiHost = apiUrl
   .replace(/^https?:\/\//, "")
-  .replace(/\/$/, "");
+  .split("/")[0]
+  .replace(/:\d+$/, "");
 const homeUrl = String(config.homeUrl || "").replace(/\/+$/, "");
 const homeHost = homeUrl.replace(/^https?:\/\//, "");
 const guideUrl = String(config.guideUrl || "").replace(/\/+$/, "");
@@ -73,6 +84,7 @@ const replacements = {
   CHANGELOG_URL: `${homeUrl}/changelog/`,
   SCRIPT_URL: `${homeUrl}/watch-party.user.js`,
   API_HOST: apiHost,
+  API_URL: apiUrl,
 };
 
 /** Substitute the frozen placeholders; unknown {{keys}} are left for the
@@ -374,6 +386,13 @@ function scanForForbidden() {
   const targets = [join(here, "build.mjs"), join(here, "config.example.json")];
   for (const entry of readdirSync(join(here, "src"), { withFileTypes: true })) {
     if (entry.isFile()) targets.push(join(here, "src", entry.name));
+  }
+  // The self-hosted backend is tracked too: its deploy templates and sources
+  // must carry placeholders, never the real hostname.
+  for (const dir of ["server/src", "server/deploy"]) {
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      if (entry.isFile()) targets.push(join(root, dir, entry.name));
+    }
   }
   for (const file of targets) {
     if (readFileSync(file, "utf8").includes(FORBIDDEN)) {

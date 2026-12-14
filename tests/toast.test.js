@@ -46,6 +46,17 @@ function toastFor(input) {
           }
     );
   }
+  if (input.autoplayBlocked) {
+    // The panel has its own standing bar for this, so the bubble only exists for
+    // a closed panel — see the panelOpen rule below, which drops it as soon as
+    // the panel is showing the same sentence.
+    candidates.push({
+      key: "autoplay:blocked",
+      text: "浏览器拦截了自动播放，点一下这个标签页就能跟上房主",
+      tone: "warn",
+      actions: []
+    });
+  }
   if (input.noticeText) {
     candidates.push({
       key: `note:${input.noticeText}`,
@@ -55,6 +66,9 @@ function toastFor(input) {
     });
   }
   for (const view of candidates) {
+    // Mirrors the userscript: a plain notice is rendered inside the open panel,
+    // so its bubble stands down rather than saying the same thing twice.
+    if (input.panelOpen && !view.actions.length) continue;
     // Mirrors the userscript: the panel already carries these buttons as bars,
     // so an action bubble would be a duplicate while the panel is open. The
     // lower-priority candidates are still considered.
@@ -64,7 +78,7 @@ function toastFor(input) {
   return null;
 }
 
-const base = { waitingName: "", request: null, mismatchUrl: "", mismatchKey: "", noticeText: "", noticeTone: "info", forceSync: false, isHost: false, panelOpen: false };
+const base = { waitingName: "", request: null, mismatchUrl: "", mismatchKey: "", noticeText: "", noticeTone: "info", forceSync: false, isHost: false, panelOpen: false, autoplayBlocked: false };
 const request = { id: "r1", fromName: "小林", label: "12:34" };
 
 test("nothing active means no bubble", () => {
@@ -121,27 +135,31 @@ test("priority order is waiting > request > different video > notice", () => {
   assert.equal(toastFor({ ...base, noticeText: "n" }).key, "note:n");
 });
 
-test("with the panel open, action bubbles stand down (the panel has the buttons)", () => {
+test("with the panel open, every bubble stands down (the panel says it already)", () => {
   // Different video (member): the panel shows 跳转到房主位置 / 强制同步.
   assert.equal(toastFor({ ...base, mismatchUrl: "u", panelOpen: true }), null);
   assert.equal(toastFor({ ...base, mismatchUrl: "u", forceSync: true, panelOpen: true }), null);
-  // Waiting, as the host: the panel shows 不等了，继续播放.
+  // Waiting: the panel has its own waiting bar.
   assert.equal(toastFor({ ...base, waitingName: "小林", isHost: true, panelOpen: true }), null);
+  assert.equal(toastFor({ ...base, waitingName: "小林", isHost: false, panelOpen: true }), null);
   // Jump request, as the host: the panel shows 跟随 TA / 忽略.
   assert.equal(toastFor({ ...base, request, isHost: true, panelOpen: true }), null);
-  // A member seeing the waiting bubble has no buttons in it, so nothing is
-  // duplicated: it keeps showing.
-  assert.equal(toastFor({ ...base, waitingName: "小林", isHost: false, panelOpen: true }).key, "wait:小林");
-  // A plain notice has no counterpart in the panel either.
-  assert.equal(toastFor({ ...base, noticeText: "已更新进度", panelOpen: true }).key, "note:已更新进度");
-  // And it is not collateral damage: a suppressed action bubble must not take the
-  // notice down with it (notices are bubble-only now).
-  assert.equal(
-    toastFor({ ...base, mismatchUrl: "u", noticeText: "连不上同步服务", panelOpen: true }).key,
-    "note:连不上同步服务"
-  );
+  // A plain notice is rendered by the panel's own inline notice line.
+  assert.equal(toastFor({ ...base, noticeText: "已更新进度", panelOpen: true }), null);
+  // The autoplay block has a standing bar in the panel — the whole point of
+  // moving it there was to stop the same sentence appearing twice on screen.
+  assert.equal(toastFor({ ...base, autoplayBlocked: true, panelOpen: true }), null);
   // Closed panel: the bubble is the only way to reach those actions.
   assert.deepEqual(toastFor({ ...base, mismatchUrl: "u" }).actions, ["jump", "force"]);
+});
+
+test("a blocked autoplay bubbles only when the panel is closed", () => {
+  const view = toastFor({ ...base, autoplayBlocked: true });
+  assert.equal(view.text, "浏览器拦截了自动播放，点一下这个标签页就能跟上房主");
+  assert.equal(view.tone, "warn");
+  assert.deepEqual(view.actions, []);
+  // It outranks a plain notice, which would otherwise be the thing on screen.
+  assert.equal(toastFor({ ...base, autoplayBlocked: true, noticeText: "已更新进度" }).key, "autoplay:blocked");
 });
 
 test("the mismatch bubble is keyed on the video, not its URL", () => {

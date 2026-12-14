@@ -1,0 +1,29 @@
+# /etc/caddy/Caddyfile  (or /etc/caddy/Caddyfile.d/watch-party.caddy)
+#
+# Replace api.example.com with the real API hostname. Caddy requests and renews
+# the certificate itself — there is no certbot timer to maintain and no reload
+# step after renewal.
+#
+# The domain must already have an A record pointing at this server *before* the
+# first start, otherwise the ACME challenge cannot succeed.
+
+api.example.com {
+	encode zstd gzip
+
+	# Node listens on 127.0.0.1:8787 only; this is the single entry point.
+	reverse_proxy 127.0.0.1:8787 {
+		transport http {
+			dial_timeout 3s
+			response_header_timeout 10s
+			keepalive 30s
+		}
+	}
+
+	log {
+		output file /var/log/caddy/watch-party-api.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		format json
+	}
+}

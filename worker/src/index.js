@@ -1,11 +1,5 @@
 import { createRoomService, HttpError } from "./room-service.js";
-
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-  "Access-Control-Max-Age": "86400"
-};
+import { CORS_HEADERS, matchRoute } from "./routes.js";
 
 export default {
   async fetch(request, env) {
@@ -53,9 +47,22 @@ export default {
         return json(await service.updateState(route.roomId, body));
       }
 
+      if (route.name === "pingParticipant") {
+        const body = await readJson(request);
+        return json(await service.pingParticipant(route.roomId, body));
+      }
+
       if (route.name === "leaveRoom") {
         const body = await readJson(request);
         return json(await service.leaveRoom(route.roomId, body));
+      }
+
+      if (route.name === "removeParticipant") {
+        const body = await readJson(request);
+        // The participant to remove comes from the path, not the body.
+        return json(
+          await service.removeParticipant(route.roomId, { ...body, participantId: route.participantId })
+        );
       }
 
       if (route.name === "getState") {
@@ -72,43 +79,6 @@ export default {
     }
   }
 };
-
-function matchRoute(method, pathname) {
-  if (method === "POST" && pathname === "/rooms") {
-    return { name: "createRoom" };
-  }
-
-  const joinMatch = pathname.match(/^\/rooms\/([^/]+)\/join$/);
-  if (method === "POST" && joinMatch) {
-    return { name: "joinRoom", roomId: joinMatch[1] };
-  }
-
-  const resumeMatch = pathname.match(/^\/rooms\/([^/]+)\/resume$/);
-  if (method === "POST" && resumeMatch) return { name: "resumeRoom", roomId: resumeMatch[1] };
-
-  const transferMatch = pathname.match(/^\/rooms\/([^/]+)\/transfer$/);
-  if (method === "POST" && transferMatch) return { name: "transferHost", roomId: transferMatch[1] };
-
-  const claimMatch = pathname.match(/^\/rooms\/([^/]+)\/claim-host$/);
-  if (method === "POST" && claimMatch) return { name: "claimHost", roomId: claimMatch[1] };
-
-  const leaveMatch = pathname.match(/^\/rooms\/([^/]+)\/leave$/);
-  if (method === "POST" && leaveMatch) {
-    return { name: "leaveRoom", roomId: leaveMatch[1] };
-  }
-
-  const stateMatch = pathname.match(/^\/rooms\/([^/]+)\/state$/);
-  if (stateMatch) {
-    if (method === "POST") {
-      return { name: "updateState", roomId: stateMatch[1] };
-    }
-    if (method === "GET") {
-      return { name: "getState", roomId: stateMatch[1] };
-    }
-  }
-
-  return { name: "notFound" };
-}
 
 async function readJson(request) {
   const contentType = request.headers.get("content-type") || "";

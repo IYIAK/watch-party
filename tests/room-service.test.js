@@ -101,7 +101,7 @@ test("a null currentTime with nothing to preserve leaves the position absent", a
   assert.equal("currentTime" in state.participants[0].state, false);
 });
 
-test("leaving a room keeps the participant row as inactive", async () => {
+test("leaving a room deletes the participant row", async () => {
   const { service } = makeService();
   const host = await service.createRoom({ displayName: "Alice" });
   const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
@@ -111,13 +111,15 @@ test("leaving a room keeps the participant row as inactive", async () => {
   await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
 
   const after = await service.getState(host.roomId);
-  assert.equal(after.participants.length, 2);
-  assert.equal(after.participants.find((p) => p.participantId === guest.participantId).status, "left");
+  // Deleting rather than marking: a permanent 「已离开」 row is what let several
+  // same-nickname entries pile up across visits.
+  assert.equal(after.participants.length, 1);
+  assert.equal(after.participants.find((p) => p.participantId === guest.participantId), undefined);
 
   // Leaving twice, or leaving a room we are not in, must not be an error: the
   // client fires this off without waiting for it.
   await service.leaveRoom(host.roomId, { participantId: guest.participantId, participantToken: guest.participantToken });
-  assert.equal((await service.getState(host.roomId)).participants.length, 2);
+  assert.equal((await service.getState(host.roomId)).participants.length, 1);
 });
 
 test("leaving as the host requires the private host token", async () => {
@@ -493,6 +495,68 @@ test("a valid recovery token restores the same room and identity after everyone 
   );
 });
 
+test("a room whose host left can be taken over by a member", async () => {
+  // Leaving as the host clears `host_participant_id` and deletes the row, so the
+  // room is explicitly ownerless. The panel offers 「成为房主」 at that moment, and
+  // the server has to accept it — the host's recovery token can no longer restore
+  // the role either, because the pointer it would have to match is gone.
+  const { service } = makeService();
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+
+  await service.leaveRoom(host.roomId, {
+    participantId: host.participantId,
+    hostToken: host.hostToken
+  });
+
+  const afterLeave = await service.getState(host.roomId);
+  assert.equal(afterLeave.hostParticipantId, null, "the room has no owner");
+
+  const claimed = await service.claimHost(host.roomId, {
+    participantId: guest.participantId,
+    participantToken: guest.participantToken
+  });
+  assert.ok(claimed.hostToken);
+
+  const state = await service.getState(host.roomId);
+  assert.equal(state.hostParticipantId, guest.participantId);
+  assert.equal(state.participants.find((p) => p.participantId === guest.participantId).role, "host");
+
+  // And the new host can actually drive the room.
+  await service.updateState(host.roomId, {
+    participantId: guest.participantId,
+    hostToken: claimed.hostToken,
+    state: { currentTime: 42, duration: 600, paused: false }
+  });
+  assert.equal((await service.getState(host.roomId)).participants[0].state.currentTime, 42);
+});
+
+test("a removed participant can reclaim the seat with its recovery token", async () => {
+  // Being removed deletes the row; the recovery token survives on purpose, so
+  // the client can re-register under the SAME participant id instead of joining
+  // again and leaving a second row for one person.
+  let clock = Date.parse("2026-06-30T12:00:00.000Z");
+  const { service } = makeService({ options: { now: () => new Date(clock).toISOString() } });
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+
+  // Long enough to look gone, so the host may act on the row.
+  clock += 5 * 60 * 1000;
+  const removed = await service.removeParticipant(host.roomId, {
+    hostToken: host.hostToken,
+    participantId: guest.participantId
+  });
+  assert.equal(removed.removed, true);
+  assert.equal((await service.getState(host.roomId)).participants.length, 1);
+
+  const restored = await service.resumeRoom(host.roomId, { recoveryToken: guest.recoveryToken });
+  assert.equal(restored.participantId, guest.participantId, "the same identity, not a new one");
+  const rows = (await service.getState(host.roomId)).participants.filter(
+    (p) => p.participantId === guest.participantId
+  );
+  assert.equal(rows.length, 1, "one row, not two for the same person");
+});
+
 test("transferring host invalidates the old credential and lets the target claim a fresh one", async () => {
   const { service } = makeService();
   const host = await service.createRoom({ displayName: "Alice" });
@@ -519,4 +583,78 @@ test("transferring host invalidates the old credential and lets the target claim
   const state = await service.getState(host.roomId);
   assert.equal(state.hostParticipantId, guest.participantId);
   assert.equal(state.participants.find((p) => p.participantId === guest.participantId).role, "host");
+});
+
+test("a host recovery into an ownerless room restores the host role and its credential", async () => {
+  // Leaving as host clears `host_participant_id` and `host_token_hash` but keeps
+  // the room alive while somebody else is still in it. Resuming with the host's
+  // own recovery token has to put the pointer back *and* hand out a credential:
+  // a host row the room does not point at can never write, and presence ages it
+  // out as offline while its owner is looking at the panel.
+  const { service } = makeService();
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+  await service.leaveRoom(host.roomId, { participantId: host.participantId, hostToken: host.hostToken });
+  assert.equal((await service.getState(host.roomId)).hostParticipantId, null);
+
+  const restored = await service.resumeRoom(host.roomId, { recoveryToken: host.recoveryToken });
+  assert.equal(restored.role, "host");
+  assert.ok(restored.hostToken, "the restored host gets a credential it can write with");
+
+  const state = await service.getState(host.roomId);
+  assert.equal(state.hostParticipantId, restored.participantId);
+  assert.equal(state.participants.find((p) => p.participantId === restored.participantId).role, "host");
+
+  // And the credential is real: both a playback report and a presence ping work.
+  await service.updateState(host.roomId, {
+    participantId: restored.participantId,
+    hostToken: restored.hostToken,
+    state: { currentTime: 42, duration: 600, paused: false }
+  });
+  await service.pingParticipant(host.roomId, {
+    participantId: restored.participantId,
+    hostToken: restored.hostToken
+  });
+  assert.equal(state.participants.length, 2, "no duplicate row for the returning host");
+});
+
+test("a host recovery into a room somebody else owns becomes a participant, not a stranded host row", async () => {
+  // The old host comes back to a room that has been taken over. It must not be
+  // re-inserted as `role = 'host'`: that row is checked against the new host's
+  // credential on every write, so it would be refused forever, and its presence
+  // would freeze until the panel called a live tab 「已离线」.
+  const { service } = makeService();
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+  await service.leaveRoom(host.roomId, { participantId: host.participantId, hostToken: host.hostToken });
+  const claimed = await service.claimHost(host.roomId, {
+    participantId: guest.participantId,
+    participantToken: guest.participantToken
+  });
+
+  const restored = await service.resumeRoom(host.roomId, { recoveryToken: host.recoveryToken });
+  assert.equal(restored.role, "participant");
+  assert.equal(restored.hostToken, undefined, "no credential for a role it does not hold");
+
+  const state = await service.getState(host.roomId);
+  assert.equal(state.hostParticipantId, guest.participantId, "the real host is untouched");
+  assert.equal(
+    state.participants.filter((p) => p.role === "host").length,
+    1,
+    "exactly one host row"
+  );
+
+  // The returning participant can still write and keep presence, which is what
+  // makes it visible as online rather than silently offline.
+  await service.updateState(host.roomId, {
+    participantId: restored.participantId,
+    participantToken: restored.participantToken,
+    state: { currentTime: 7, duration: 600, paused: true }
+  });
+  await service.pingParticipant(host.roomId, {
+    participantId: restored.participantId,
+    participantToken: restored.participantToken
+  });
+  assert.equal((await service.getState(host.roomId)).participants.length, 2);
+  assert.ok(claimed.hostToken);
 });

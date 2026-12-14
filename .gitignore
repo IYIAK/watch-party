@@ -9,5 +9,10 @@ site/wrangler.home.toml
 site/config.json
 # 交接文档：含真实域名 / Worker 名 / D1 id，只给本地 agent 看
 HANDOFF.md
+# 自建服务端：依赖与数据库都是本地产物，别入库
+server/node_modules/
+server/data/
 # agent 工作区：交接文档、memory 日志里同样含真实域名，别被 git add -A 带上
 .workbuddy/
+# 沙箱下 npx wrangler 会 spawn EPERM，部署时临时本地安装一份；用完删掉，别入库
+.wrangler-run/

@@ -54,9 +54,14 @@ class Statement {
     }
 
     if (sql.startsWith("INSERT INTO participants")) {
-      // VALUES (?, ?, ?, 'host'|'participant', '{}', ?, ?)
-      const role = sql.includes("'host'") ? "host" : "participant";
-      const [id, room_id, display_name, participant_token_hash, created_at, updated_at] = p;
+      // VALUES (?, ?, ?, 'host'|'participant', '{}', ?, ?) — or a bound role,
+      // which `resumeRoom` uses because the role it recovers with may have to be
+      // corrected (a host returning to a room somebody else now owns).
+      const literalRole = sql.includes("'host'") ? "host" : sql.includes("'participant'") ? "participant" : null;
+      const role = literalRole || p[3];
+      const [id, room_id, display_name, participant_token_hash, created_at, updated_at] = literalRole
+        ? p
+        : [p[0], p[1], p[2], p[4], p[5], p[6]];
       participants.set(id, {
         id,
         room_id,
@@ -108,6 +113,15 @@ class Statement {
     if (sql.startsWith("UPDATE participants SET inactive_reason = NULL, updated_at")) {
       const [updated_at, participant_token_hash, id, room_id] = p; const row = participants.get(id);
       if (row && row.room_id === room_id) { row.inactive_reason = null; row.updated_at = updated_at; row.participant_token_hash = participant_token_hash; }
+      return { success: true };
+    }
+
+    // Presence ping: refreshes the timestamp only. Note the column order — this
+    // is `SET updated_at = ?, inactive_reason = NULL`, the reverse of the resume
+    // statement above, so it needs its own branch rather than sharing one.
+    if (sql.startsWith("UPDATE participants SET updated_at = ?, inactive_reason = NULL")) {
+      const [updated_at, id, room_id] = p; const row = participants.get(id);
+      if (row && row.room_id === room_id) { row.updated_at = updated_at; row.inactive_reason = null; }
       return { success: true };
     }
 
@@ -165,9 +179,27 @@ class Statement {
     if (sql.startsWith("UPDATE participants SET role")) {
       if (sql.includes("WHERE room_id = ? AND role = 'host'")) {
         for (const row of participants.values()) if (row.room_id === p[0] && row.role === "host") row.role = "participant";
+      } else if (sql.startsWith("UPDATE participants SET role = ?, inactive_reason")) {
+        // resumeRoom: SET role = ?, inactive_reason = NULL, updated_at = ?, participant_token_hash = ?
+        const [role, updated_at, hash, id, room_id] = p;
+        const row = participants.get(id);
+        if (row && row.room_id === room_id) {
+          row.role = role;
+          row.inactive_reason = null;
+          row.updated_at = updated_at;
+          row.participant_token_hash = hash;
+        }
       } else {
         const [id, room_id] = p.slice(-2); const row = participants.get(id); if (row && row.room_id === room_id) row.role = "host";
       }
+      return { success: true };
+    }
+
+    // Leaving as the host: the room loses its owner. Only the id is bound, so
+    // this must be handled before the generic form below (which expects four).
+    if (sql.startsWith("UPDATE rooms SET host_participant_id = NULL, host_token_hash = NULL")) {
+      const row = rooms.get(p[0]);
+      if (row) { row.host_participant_id = null; row.host_token_hash = null; }
       return { success: true };
     }
 
@@ -207,6 +239,12 @@ class Statement {
 
     if (sql.startsWith("SELECT id FROM participants WHERE room_id = ? AND inactive_reason IS NULL")) {
       return [...participants.values()].filter((r) => r.room_id === p[0] && !r.inactive_reason).map((r) => ({ id: r.id }));
+    }
+
+    // "Is anybody still in this room?" — leaving deletes the row now, so the
+    // emptiness check no longer filters on inactive_reason.
+    if (sql.startsWith("SELECT id FROM participants WHERE room_id = ?")) {
+      return [...participants.values()].filter((r) => r.room_id === p[0]).map((r) => ({ id: r.id }));
     }
 
     if (sql.startsWith("SELECT * FROM participants WHERE room_id = ? AND id = ?")) {

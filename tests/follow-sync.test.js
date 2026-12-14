@@ -3,37 +3,93 @@ import assert from "node:assert/strict";
 
 // The userscript ships as a single Tampermonkey IIFE, so the follow math cannot
 // be imported directly. This file pins the *contract* of hostPositionAt /
-// reportAgeSec / needsAlign / nextFetchDelayMs with reference implementations
-// kept in sync with the `syncEngine` module in userscript/watch-party.user.js.
-// If you change the module, update this copy and these expectations together.
+// playbackAgeSec / presenceAgeSec / needsAlign / nextFetchDelayMs with reference
+// implementations kept in sync with the `syncEngine` module in
+// userscript/watch-party.user.js. If you change the module, update this copy and
+// these expectations together.
 
 const CONFIG = {
   fetchIntervalIdleMs: 5000,
   fetchIntervalActiveMs: 1500,
-  fetchIntervalSoloMs: 10000,
-  reportIntervalMs: 5000,
+  fetchIntervalHostMs: 1500,
+  fetchIntervalSoloMs: 4000,
+  longPollRestartMs: 150,
+  reportIntervalMs: 3000,
   reportIntervalSoloMs: 30000,
   driftThresholdSec: 2,
   resumeAlignSec: 1,
-  reportAgeMaxSec: 20
+  reportAgeMaxSec: 20,
+  rateApplyGraceMs: 1200,
+  rateFollowProtectionMs: 8000,
+  rateMatchTolerance: 0.01
 };
 
-// Where the host is right now, given how stale their report is.
+// Mirrors normalizeRateValue: a bad report must never hand the room a 0× player.
+function normalizeRateValue(value) {
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate <= 0) return 1;
+  return rate;
+}
+
+// Mirrors rateMatches: is the local player already at the host's speed?
+function rateMatches(hostRate, localRate) {
+  return Math.abs(normalizeRateValue(hostRate) - normalizeRateValue(localRate)) <= CONFIG.rateMatchTolerance;
+}
+
+// Mirrors rateWritable: a member who just picked their own speed keeps it for
+// the protection window; a tab that does not own sync never writes at all.
+function rateWritable(now, lastManualAt, owning) {
+  if (!owning) return false;
+  return now - lastManualAt >= CONFIG.rateFollowProtectionMs;
+}
+
+// Mirrors noteRateChange's ownership test: a ratechange inside the window opened
+// by our own write is ours, and so is one before we have ever written (the
+// player restoring its remembered speed is not a user decision).
+function isOurRateChange(now, lastProgrammaticAt) {
+  if (!lastProgrammaticAt) return true;
+  return now - lastProgrammaticAt <= CONFIG.rateApplyGraceMs;
+}
+
+// Mirrors publishableRate: while a member holds a speed of their own, the room
+// keeps hearing the host's rate, so the host's extrapolation stays authoritative.
+function publishableRate(localRate, hostRate, holdingOwnSpeed) {
+  if (holdingOwnSpeed) return normalizeRateValue(hostRate);
+  return normalizeRateValue(localRate);
+}
+
+// Where the host is right now, given how stale their report is. `rate` is the
+// host's playback speed: at 1.5× they cover 1.5 seconds of video per second.
 function hostPositionAt(state, ageSec) {
   const t = state && typeof state.currentTime === "number" ? state.currentTime : NaN;
   if (!Number.isFinite(t)) return null;
   if (state.paused || state.buffering) return t;
   const age = Number.isFinite(ageSec) && ageSec > 0 ? Math.min(ageSec, CONFIG.reportAgeMaxSec) : 0;
-  return t + age;
+  const rate = Number(state.rate) > 0 && Number.isFinite(Number(state.rate)) ? Number(state.rate) : 1;
+  return t + age * rate;
 }
 
-// Age of a report, measured on server timestamps only.
-function reportAgeSec(roomState, participant, maxSec) {
+// Age of a *playback* report, measured on server timestamps only.
+//
+// Deliberately NOT capped. Capping it to the window it is later compared against
+// turns "far beyond the window" into "exactly at the window", which is how the
+// offline state used to become unreachable.
+function playbackAgeSec(roomState, participant) {
   const serverNow = Date.parse((roomState && roomState.serverTime) || "");
-  const reportedAt = Date.parse((participant && participant.updatedAt) || "");
-  if (!Number.isFinite(serverNow) || !Number.isFinite(reportedAt)) return 0;
-  const age = (serverNow - reportedAt) / 1000;
-  return age > 0 ? Math.min(age, maxSec) : 0;
+  const sampledAt = Date.parse((participant && participant.state && participant.state.sampledAt) || "");
+  if (!Number.isFinite(serverNow) || !Number.isFinite(sampledAt)) return 0;
+  const age = (serverNow - sampledAt) / 1000;
+  return age > 0 ? age : 0;
+}
+
+// Age of *any* sign of life from this row: reports and heartbeats both refresh
+// updatedAt, so this is presence rather than playback.
+function presenceAgeSec(roomState, participant) {
+  const serverNow = Date.parse((roomState && roomState.serverTime) || "");
+  const updatedAt = Date.parse((participant && participant.updatedAt) || "");
+  if (!Number.isFinite(serverNow) || !Number.isFinite(updatedAt)) return 0;
+  const age = (serverNow - updatedAt) / 1000;
+  return age > 0 ? age : 0;
 }
 
 // Does the local player have to move?
@@ -46,7 +102,12 @@ function needsAlign(target, localTime, toleranceSec, protectedSeek) {
 // Mirrors nextFetchDelayMs + reportDelayMs in the userscript.
 function nextFetchDelayMs(ctx) {
   if (!ctx.inRoom) return CONFIG.fetchIntervalIdleMs;
+  if (ctx.longPoll) {
+    const failures = Number(ctx.failures) || 0;
+    return failures ? Math.min(8000, 300 * 2 ** (failures - 1)) : CONFIG.longPollRestartMs;
+  }
   if (ctx.solo) return CONFIG.fetchIntervalSoloMs;
+  if (ctx.host) return CONFIG.fetchIntervalHostMs;
   return ctx.following ? CONFIG.fetchIntervalActiveMs : CONFIG.fetchIntervalIdleMs;
 }
 
@@ -62,7 +123,7 @@ function waitingParticipant(roomState, selfId, skipWait, freshSec) {
   for (const p of roomState.participants) {
     if (p.participantId === selfId) continue;
     if (!p.state || !p.state.buffering) continue;
-    if (reportAgeSec(roomState, p, freshSec) >= freshSec) continue;
+    if (playbackAgeSec(roomState, p) >= freshSec) continue;
     if (!best || Date.parse(p.updatedAt) > Date.parse(best.updatedAt)) best = p;
   }
   return best ? { participantId: best.participantId, name: best.displayName || "朋友" } : null;
@@ -84,10 +145,10 @@ const at = (iso, seconds) => new Date(Date.parse(iso) + seconds * 1000).toISOStr
 test("a late follower is pulled to where the host really is", () => {
   // Host pressed play at 20s and reported immediately; the follower only polls
   // six seconds later.
-  const host = { state: { currentTime: 20, paused: false }, updatedAt: T0 };
+  const host = { state: { currentTime: 20, paused: false, sampledAt: T0 }, updatedAt: T0 };
   const roomState = { serverTime: at(T0, 6) };
 
-  const age = reportAgeSec(roomState, host, CONFIG.reportAgeMaxSec);
+  const age = playbackAgeSec(roomState, host);
   assert.equal(age, 6);
 
   const target = hostPositionAt(host.state, age);
@@ -102,9 +163,9 @@ test("a late follower is pulled to where the host really is", () => {
 });
 
 test("drift correction also aims at the extrapolated position", () => {
-  const host = { state: { currentTime: 100, paused: false }, updatedAt: T0 };
+  const host = { state: { currentTime: 100, paused: false, sampledAt: T0 }, updatedAt: T0 };
   const roomState = { serverTime: at(T0, 4) };
-  const target = hostPositionAt(host.state, reportAgeSec(roomState, host, CONFIG.reportAgeMaxSec));
+  const target = hostPositionAt(host.state, playbackAgeSec(roomState, host));
   assert.equal(target, 104);
   // 103s locally is 1s behind the real position: inside the 2s drift tolerance,
   // so no seek is issued.
@@ -120,6 +181,11 @@ test("drift correction also aims at the extrapolated position", () => {
 test("a paused or buffering host does not move while the report ages", () => {
   assert.equal(hostPositionAt({ currentTime: 30, paused: true }, 7), 30);
   assert.equal(hostPositionAt({ currentTime: 30, paused: false }, 7), 37);
+  // A host on 1.5× covers 10.5 seconds of video in those 7 seconds of clock.
+  assert.equal(hostPositionAt({ currentTime: 30, paused: false, rate: 1.5 }, 7), 40.5);
+  // A missing or nonsense rate falls back to 1× instead of poisoning the target.
+  assert.equal(hostPositionAt({ currentTime: 30, paused: false, rate: 0 }, 7), 37);
+  assert.equal(hostPositionAt({ currentTime: 30, paused: false, rate: "fast" }, 7), 37);
   assert.equal(hostPositionAt({ currentTime: 30, paused: false, buffering: true }, 7), 30);
 });
 
@@ -139,31 +205,50 @@ test("hostPositionAt returns null when there is no usable position", () => {
 });
 
 // ---------------------------------------------------------------------------
-// reportAgeSec
+// playbackAgeSec / presenceAgeSec
 // ---------------------------------------------------------------------------
 
-test("reportAgeSec uses server timestamps only", () => {
-  const participant = { updatedAt: T0 };
-  assert.equal(reportAgeSec({ serverTime: at(T0, 7) }, participant, 20), 7);
-  assert.equal(reportAgeSec({ serverTime: at(T0, 0.5) }, participant, 20), 0.5);
+test("both ages use server timestamps only", () => {
+  const participant = { updatedAt: T0, state: { sampledAt: T0 } };
+  assert.equal(playbackAgeSec({ serverTime: at(T0, 7) }, participant), 7);
+  assert.equal(presenceAgeSec({ serverTime: at(T0, 7) }, participant), 7);
+  assert.equal(presenceAgeSec({ serverTime: at(T0, 0.5) }, participant), 0.5);
 });
 
-test("reportAgeSec never guesses from a local clock", () => {
-  const participant = { updatedAt: T0 };
+test("neither age guesses from a local clock", () => {
+  const participant = { updatedAt: T0, state: { sampledAt: T0 } };
   // No serverTime at all (older Worker), or unparseable values: treat as fresh
   // rather than subtracting a local clock that may be minutes off.
-  assert.equal(reportAgeSec({}, participant, 20), 0);
-  assert.equal(reportAgeSec({ serverTime: "not-a-date" }, participant, 20), 0);
-  assert.equal(reportAgeSec({ serverTime: at(T0, 7) }, {}, 20), 0);
-  assert.equal(reportAgeSec(null, participant, 20), 0);
+  assert.equal(playbackAgeSec({}, participant), 0);
+  assert.equal(presenceAgeSec({}, participant), 0);
+  assert.equal(playbackAgeSec({ serverTime: "not-a-date" }, participant), 0);
+  assert.equal(presenceAgeSec({ serverTime: "not-a-date" }, participant), 0);
+  assert.equal(playbackAgeSec({ serverTime: at(T0, 7) }, {}), 0);
+  assert.equal(presenceAgeSec({ serverTime: at(T0, 7) }, {}), 0);
+  assert.equal(playbackAgeSec(null, participant), 0);
+  assert.equal(presenceAgeSec(null, participant), 0);
 });
 
-test("reportAgeSec clamps to the caller's cap and never goes negative", () => {
-  const participant = { updatedAt: T0 };
-  assert.equal(reportAgeSec({ serverTime: at(T0, 600) }, participant, 20), 20);
-  assert.equal(reportAgeSec({ serverTime: at(T0, 600) }, participant, 60), 60);
-  // A report stamped in the future is bogus; treat it as fresh, not negative.
-  assert.equal(reportAgeSec({ serverTime: at(T0, -3) }, participant, 20), 0);
+test("a heartbeat refreshes presence but never playback", () => {
+  // The report happened at T0; six minutes later the tab pings again, which
+  // rewrites updatedAt and leaves state_json alone. Before the split this row
+  // aged from the report for both purposes and was declared offline while its
+  // tab was wide open.
+  const participant = { updatedAt: at(T0, 360), state: { sampledAt: T0 } };
+  const roomState = { serverTime: at(T0, 361) };
+  assert.equal(presenceAgeSec(roomState, participant), 1);
+  assert.equal(playbackAgeSec(roomState, participant), 361);
+});
+
+test("ages are never capped and never go negative", () => {
+  const participant = { updatedAt: T0, state: { sampledAt: T0 } };
+  // Capping the age to the window it is later compared against is what used to
+  // make "far beyond the window" indistinguishable from "exactly at it".
+  assert.equal(presenceAgeSec({ serverTime: at(T0, 600) }, participant), 600);
+  assert.equal(playbackAgeSec({ serverTime: at(T0, 600) }, participant), 600);
+  // A stamp in the future is bogus; treat it as fresh, not negative.
+  assert.equal(presenceAgeSec({ serverTime: at(T0, -3) }, participant), 0);
+  assert.equal(playbackAgeSec({ serverTime: at(T0, -3) }, participant), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -188,32 +273,115 @@ test("only a tab that can actually be moved polls fast", () => {
     nextFetchDelayMs({ inRoom: true, solo: false, following: true }),
     CONFIG.fetchIntervalActiveMs
   );
-  // The host never follows itself, and a member who is not following (different
-  // video, auto-follow off) cannot be pulled anywhere — the fast rate would be
-  // pure traffic. This is what keeps an idle room from burning the free quota.
+  // The host never follows, but it still polls at the fast rate: that poll is
+  // how a stalled member, a seek request or a joiner gets noticed.
+  assert.equal(
+    nextFetchDelayMs({ inRoom: true, solo: false, host: true }),
+    CONFIG.fetchIntervalHostMs
+  );
+  // A member who is not following (different video, auto-follow off) cannot be
+  // pulled anywhere — the fast rate would be pure traffic for nothing. In
+  // practice such a tab long-polls instead, so this is the fallback path.
   assert.equal(
     nextFetchDelayMs({ inRoom: true, solo: false, following: false }),
     CONFIG.fetchIntervalIdleMs
   );
   assert.equal(nextFetchDelayMs({ inRoom: true, solo: true, following: false }), CONFIG.fetchIntervalSoloMs);
+  assert.equal(nextFetchDelayMs({ inRoom: true, solo: true, host: true }), CONFIG.fetchIntervalSoloMs);
   assert.equal(nextFetchDelayMs({ inRoom: false, solo: false, following: false }), CONFIG.fetchIntervalIdleMs);
 });
 
-test("solo heartbeat drops but a populated room keeps the 5s beat", () => {
+test("solo heartbeat drops but a populated room keeps the fast beat", () => {
   assert.equal(reportDelayMs({ solo: true }), CONFIG.reportIntervalSoloMs);
   assert.equal(reportDelayMs({ solo: false }), CONFIG.reportIntervalMs);
 });
 
-test("a day in a room stays inside the free request quota", () => {
-  const day = 24 * 60 * 60 * 1000;
-  const requestsPerDay = (reportMs, fetchMs) => day / reportMs + day / fetchMs;
-  // Alone: ~11.5k/day (was ~26k with the flat 5s + 10s cadence).
-  const solo = requestsPerDay(CONFIG.reportIntervalSoloMs, CONFIG.fetchIntervalSoloMs);
-  assert.ok(solo < 15000, `solo day should be cheap, got ${Math.round(solo)}`);
-  // Present but not syncing: no fast polling, so ~34.5k/day (was ~75k).
-  const idle = requestsPerDay(CONFIG.reportIntervalMs, CONFIG.fetchIntervalIdleMs);
-  assert.ok(idle < 40000, `idle day should stay under 40k, got ${Math.round(idle)}`);
+// Mirrors the re-arm in fetchNow: only crossing the solo/non-solo line changes the
+// heartbeat cadence. Rescheduling on every roster change would reset the timer
+// every couple of seconds and the heartbeat would never fire; not rescheduling at
+// all left a freshly loaded tab on the 30s solo beat for half a minute.
+function shouldRearmBeat(prevCount, count) {
+  return (prevCount <= 1) !== (count <= 1);
+}
+
+test("the heartbeat is re-armed when the solo line is crossed", () => {
+  assert.equal(shouldRearmBeat(0, 2), true, "first roster after a page load");
+  assert.equal(shouldRearmBeat(1, 2), true, "somebody joined");
+  assert.equal(shouldRearmBeat(2, 1), true, "everybody else left");
+  assert.equal(shouldRearmBeat(2, 3), false, "same cadence");
+  assert.equal(shouldRearmBeat(3, 2), false);
+  assert.equal(shouldRearmBeat(1, 1), false);
 });
+
+test("an hour in a room costs a few thousand requests at most", () => {
+  const hour = 60 * 60 * 1000;
+  const perHour = (reportMs, fetchMs) => hour / reportMs + hour / fetchMs;
+  // The host polls at 1.5s and reports every 3s: ~3.6k/hour, about 1 request per
+  // second. Trivial for one server, and the reason the old 5s cadence could go.
+  const host = perHour(CONFIG.reportIntervalMs, CONFIG.fetchIntervalHostMs);
+  assert.ok(host < 4000, `host hour should stay under 4k, got ${Math.round(host)}`);
+  // Alone: the poll slows to 4s and the heartbeat to 30s.
+  const solo = perHour(CONFIG.reportIntervalSoloMs, CONFIG.fetchIntervalSoloMs);
+  assert.ok(solo < 1300, `solo hour should stay under 1.3k, got ${Math.round(solo)}`);
+});
+
+test("a held request replaces the fast tick instead of adding to it", () => {
+  const hour = 60 * 60 * 1000;
+  // In a two-person room a long poll comes back once per host heartbeat, then
+  // re-arms immediately. That is the floor — it cannot be beaten while both
+  // sides still write every 5s.
+  const longPollPerHour = hour / CONFIG.reportIntervalMs;
+  const fastTickPerHour = hour / CONFIG.fetchIntervalActiveMs;
+  assert.ok(
+    longPollPerHour <= fastTickPerHour / 2,
+    `a held request should cost at most half the tick it replaces, got ${longPollPerHour} vs ${fastTickPerHour}`
+  );
+
+  assert.equal(nextFetchDelayMs({ inRoom: true, longPoll: true }), CONFIG.longPollRestartMs);
+  assert.equal(nextFetchDelayMs({ inRoom: true, longPoll: true, failures: 1 }), 300);
+  assert.equal(nextFetchDelayMs({ inRoom: true, longPoll: true, failures: 9 }), 8000);
+  assert.equal(nextFetchDelayMs({ inRoom: false, longPoll: true }), CONFIG.fetchIntervalIdleMs);
+});
+
+// ---------------------------------------------------------------------------
+// isOurSeek
+// ---------------------------------------------------------------------------
+// Mirrors isOurSeek in the userscript. Two ways to claim a seeked event as ours,
+// and no way to deny one: arriving quickly is enough, and so is arriving late but
+// landing on our target. The landing position must never *disown* a fast event —
+// players snap to keyframes, and that mistake froze members for ten seconds.
+function isOurSeek({ settled = false, sinceMs, target = null, localTime = null }) {
+  if (settled) return false;
+  if (sinceMs > 5000) return false;
+  if (sinceMs <= 600) return true;
+  if (Number.isFinite(localTime) && target !== null) {
+    return Math.abs(localTime - target) <= 1;
+  }
+  return false;
+}
+
+test("a slow seek that lands on our target is still ours", () => {
+  // Buffering delayed the event by 2s; the old rule read it as a user drag.
+  assert.equal(isOurSeek({ sinceMs: 2000, target: 1200, localTime: 1200.4 }), true);
+  assert.equal(isOurSeek({ sinceMs: 4000, target: 300, localTime: 299.2 }), true);
+  // Landed somewhere else, and late: the user moved it while we were seeking.
+  assert.equal(isOurSeek({ sinceMs: 2000, target: 1200, localTime: 30 }), false);
+  // An instant seek is ours even before the player reports a position.
+  assert.equal(isOurSeek({ sinceMs: 120, target: 600 }), true);
+  // The same event a second later, player still silent, is not.
+  assert.equal(isOurSeek({ sinceMs: 900, target: 600 }), false);
+  // Nothing is ours once the window closed or the seek already settled.
+  assert.equal(isOurSeek({ sinceMs: 6000, target: 600, localTime: 600 }), false);
+  assert.equal(isOurSeek({ settled: true, sinceMs: 50, target: 600, localTime: 600 }), false);
+});
+
+test("a fast seek stays ours even when the player snapped to a keyframe", () => {
+  // The regression: landing 6s away from the target must not turn a 400ms seek
+  // into "the user dragged the timeline" — that armed the 10s protection.
+  assert.equal(isOurSeek({ sinceMs: 400, target: 1200, localTime: 1194 }), true);
+  assert.equal(isOurSeek({ sinceMs: 580, target: 1200, localTime: 600 }), true);
+});
+
 
 // ---------------------------------------------------------------------------
 // Cross-tab: which tab may report
@@ -310,7 +478,9 @@ function participant(id, stateOver = {}, updatedAt = T0) {
     participantId: id,
     displayName: id,
     updatedAt,
-    state: { currentTime: 10, paused: false, buffering: false, ...stateOver }
+    // A playback report carries its own sampledAt, and playback age is measured
+    // from that — never from updatedAt, which a heartbeat also refreshes.
+    state: { currentTime: 10, paused: false, buffering: false, sampledAt: updatedAt, ...stateOver }
   };
 }
 function room(participants, serverOffsetSec) {
@@ -444,4 +614,168 @@ test("only a meaningful drag is sent to the host", () => {
   assert.equal(worthRequesting(100, 40, 5), true);
   assert.equal(worthRequesting(null, 40, 5), false);
   assert.equal(worthRequesting(100, NaN, 5), false);
+});
+
+// ---------------------------------------------------------------------------
+// Playback speed: matching the rate instead of correcting its symptom
+// ---------------------------------------------------------------------------
+
+test("a bad rate never hands the room a broken player", () => {
+  assert.equal(normalizeRateValue(1.5), 1.5);
+  assert.equal(normalizeRateValue("2"), 2);
+  // Missing, zero, negative and nonsense all mean 1× — the server applies the
+  // same floor, so a report that omits `rate` behaves like one that says 1.
+  assert.equal(normalizeRateValue(undefined), 1);
+  assert.equal(normalizeRateValue(null), 1);
+  assert.equal(normalizeRateValue(0), 1);
+  assert.equal(normalizeRateValue(-2), 1);
+  assert.equal(normalizeRateValue("fast"), 1);
+  assert.equal(normalizeRateValue(NaN), 1);
+});
+
+test("the host's speed is followed, a matching one is left alone", () => {
+  assert.equal(rateMatches(1.5, 1), false);
+  assert.equal(rateMatches(1.5, 1.5), true);
+  // Float noise from the player must not count as a difference, or the panel
+  // would rewrite the rate on every single poll.
+  assert.equal(rateMatches(1.25, 1.250001), true);
+  assert.equal(rateMatches(1, 1.25), false);
+  // A missing local rate is 1×, not "unknown": that is what the adapter reports.
+  assert.equal(rateMatches(1, undefined), true);
+});
+
+test("a rate the member picked themselves survives the protection window", () => {
+  const now = 100000;
+  // Our own write 1.2s ago is recognised as ours: keep following the host.
+  assert.equal(rateWritable(now, 0, true), true);
+  // The member picked 2× three seconds ago: leave them alone.
+  assert.equal(rateWritable(now, now - 3000, true), false);
+  // ...but only for eight seconds; after that the host wins again.
+  assert.equal(rateWritable(now, now - CONFIG.rateFollowProtectionMs, true), true);
+  assert.equal(rateWritable(now, now - CONFIG.rateFollowProtectionMs - 1, true), true);
+  // A passive tab never writes playback rate at all.
+  assert.equal(rateWritable(now, 0, false), false);
+});
+
+test("a ratechange before our first write is the player, not the user", () => {
+  // B站 restores its own remembered speed on load, before the script has written
+  // anything. Treating that as a deliberate pick would park the member on a stale
+  // speed for the whole protection window.
+  assert.equal(isOurRateChange(100000, 0), true);
+  assert.equal(isOurRateChange(100000, 100000 - CONFIG.rateApplyGraceMs), true);
+  assert.equal(isOurRateChange(100000, 100000 - CONFIG.rateApplyGraceMs - 1), false);
+});
+
+test("a member holding their own speed still publishes the host's", () => {
+  // Not holding: publish what this tab really plays, so the host sees a follower
+  // who is (correctly) at the same speed.
+  assert.equal(publishableRate(1.5, 1.5, false), 1.5);
+  // Holding: the room must not start extrapolating at *this member's* speed, or
+  // the member would look like the reference and the host like the laggard.
+  assert.equal(publishableRate(2, 1.5, true), 1.5);
+  // No host report yet: 1× is the only safe reference.
+  assert.equal(publishableRate(2, undefined, true), 1);
+});
+
+test("following the rate removes the drift that the seek correction chased", () => {
+  // Host on 1.5×, member stuck on 1×. Over 5 seconds of clock the gap grows to
+  // 2.5s of video: past the 2s drift threshold, so the member gets yanked back.
+  const hostState = { currentTime: 30, paused: false, rate: 1.5 };
+  const target = hostPositionAt(hostState, 5);
+  assert.equal(target, 37.5);
+  const stillAt1x = 30 + 5; // the member really advanced 1s per second
+  assert.equal(needsAlign(target, stillAt1x, CONFIG.driftThresholdSec, false), true);
+  // Once the rate is followed, the member advances at the same speed and the gap
+  // stops growing — the correction stops firing and playback stays smooth.
+  const atHostRate = 30 + 5 * 1.5;
+  assert.equal(needsAlign(target, atHostRate, CONFIG.driftThresholdSec, false), false);
+});
+
+// ---------------------------------------------------------------------------
+// How well do we know where the host is? live / stale / offline
+//
+// The rule that matters: while the host's report is stale the member is NOT
+// corrected. With only an old snapshot, "the member is ahead" is equally
+// consistent with a normally-playing member and with one that stalled, so there is
+// no way to tell which direction to move — any correction would be a guess that
+// yanks the member backwards during a heartbeat gap.
+// ---------------------------------------------------------------------------
+
+const SIGNAL_CFG = { ...CONFIG, presenceWindowMs: 90000, followExtrapolateMaxSec: 3.5 };
+
+// Mirrors followSignalState in the userscript. Three inputs, because "gone" and
+// "not publishing a timeline" are two different facts: presence silence is the
+// only thing that makes somebody offline, and a host who is present but idle
+// stops at stale (no timeline to follow) rather than disappearing.
+function followSignalState(rawAgeSec, clampedAgeSec, presenceAgeSec, cfg) {
+  if (!Number.isFinite(rawAgeSec)) return "live";
+  if (Number.isFinite(presenceAgeSec) && presenceAgeSec * 1000 > cfg.presenceWindowMs) return "offline";
+  if (rawAgeSec > clampedAgeSec + 0.01) return "stale";
+  return "live";
+}
+
+// Mirrors resumeVerdict in the userscript.
+function resumeVerdict(gapSec, driftSec, cfg) {
+  if (gapSec * 1000 <= cfg.presenceWindowMs) return { kind: "silent" };
+  if (!Number.isFinite(driftSec) || Math.abs(driftSec) <= cfg.driftThresholdSec) return { kind: "notice" };
+  return { kind: "ask", driftSec };
+}
+
+test("a fresh report is live and gets extrapolated", () => {
+  assert.equal(followSignalState(1, 1, 1, SIGNAL_CFG), "live");
+  assert.equal(followSignalState(3.5, 3.5, 3.5, SIGNAL_CFG), "live");
+});
+
+test("beyond the extrapolation cap the signal is stale, not offline", () => {
+  // The clamped age stops at 3.5 while the real age keeps growing, but the tab
+  // is still checking in — there is nothing to follow, yet nobody has gone.
+  assert.equal(followSignalState(10, 3.5, 1, SIGNAL_CFG), "stale");
+  assert.equal(followSignalState(59, 3.5, 1, SIGNAL_CFG), "stale");
+  assert.equal(followSignalState(600, 3.5, 1, SIGNAL_CFG), "stale");
+});
+
+test("a host who is present but idle stops at stale", () => {
+  // The whole point of v2.3.0: presence and playback are separate facts. A tab
+  // that has published no playback for ten minutes but is pinging every ten
+  // seconds is online and idle, not offline.
+  assert.equal(followSignalState(600, 3.5, 10, SIGNAL_CFG), "stale");
+  // And a fresh playback report from a tab that has somehow gone quiet is not
+  // enough to call it live forever.
+  assert.equal(followSignalState(1, 1, 600, SIGNAL_CFG), "offline");
+});
+
+test("a long silence is offline", () => {
+  assert.equal(followSignalState(120, 3.5, 120, SIGNAL_CFG), "offline");
+  // Exactly at the window is still here; one millisecond past it is gone.
+  assert.equal(followSignalState(91, 3.5, 90, SIGNAL_CFG), "stale");
+  assert.equal(followSignalState(91, 3.5, 90.001, SIGNAL_CFG), "offline");
+});
+
+test("an unknown age is treated as live rather than guessed away", () => {
+  // Missing data must never silently stop following.
+  assert.equal(followSignalState(NaN, 0, NaN, SIGNAL_CFG), "live");
+});
+
+test("a short gap resumes silently", () => {
+  // Ordinary heartbeat jitter: the member never noticed anything.
+  assert.deepEqual(resumeVerdict(5, 12, SIGNAL_CFG), { kind: "silent" });
+  assert.deepEqual(resumeVerdict(89, 30, SIGNAL_CFG), { kind: "silent" });
+});
+
+test("after a real outage, a small difference only gets a notice", () => {
+  // This is the case worth getting right: the gap was long, but the two players
+  // happen to agree, so there is nothing to decide and no buttons to show.
+  assert.deepEqual(resumeVerdict(120, 1.5, SIGNAL_CFG), { kind: "notice" });
+  assert.deepEqual(resumeVerdict(120, -2, SIGNAL_CFG), { kind: "notice" });
+});
+
+test("after a real outage, a real difference asks the user", () => {
+  const verdict = resumeVerdict(600, -192, SIGNAL_CFG);
+  assert.equal(verdict.kind, "ask");
+  assert.equal(verdict.driftSec, -192);
+});
+
+test("an unknown difference is not treated as agreement", () => {
+  // If either side has no position we cannot claim they match.
+  assert.deepEqual(resumeVerdict(120, NaN, SIGNAL_CFG), { kind: "notice" });
 });

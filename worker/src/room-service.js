@@ -177,6 +177,11 @@ export function createRoomService(db, options = {}) {
       return { ok: true, ignored: true };
     }
     const timestamp = now();
+    // Stamped by the server, never by the client: this is what tells "this person
+    // is playing something in the room" apart from "this person merely has the
+    // page open". A client-supplied value could be stale or spoofed, and the whole
+    // follow decision hangs off it.
+    cleanState.syncedAt = timestamp;
 
     await db
       .prepare(
@@ -226,16 +231,35 @@ export function createRoomService(db, options = {}) {
     }
 
     const timestamp = now();
+    // Leaving deletes the row outright, the same way the host's 移除 does.
+    //
+    // It used to only stamp `inactive_reason = 'left'`, which left a permanent
+    // 「已离开」 entry for every visit — and because joining mints a brand new
+    // participantId each time, coming back to a room you had left reliably
+    // produced several rows with the same nickname and no way to tell them apart.
+    // Presence now has its own heartbeat, so there is nothing left that needs the
+    // row to linger: a departure is simply shown as the row disappearing.
     await db
-      .prepare("UPDATE participants SET inactive_reason = 'left', updated_at = ? WHERE id = ? AND room_id = ?")
-      .bind(timestamp, participant.id, room.id)
+      .prepare("DELETE FROM participants WHERE id = ? AND room_id = ?")
+      .bind(participant.id, room.id)
       .run();
+
+    // The host can leave while others stay, which leaves the room without an
+    // owner. Clearing `host_participant_id` (rather than pointing it at a row
+    // that no longer exists) is what lets `claimHost` accept the next volunteer;
+    // until then the room is explicitly ownerless, which the panel shows.
+    if (room.host_participant_id === participant.id) {
+      await db
+        .prepare("UPDATE rooms SET host_participant_id = NULL, host_token_hash = NULL WHERE id = ?")
+        .bind(room.id)
+        .run();
+    }
 
     // Remove the room as soon as its last participant leaves. The NOT EXISTS
     // guard keeps this atomic at the database level, so a concurrent join is
     // not mistaken for an empty room.
     const active = await db
-      .prepare("SELECT id FROM participants WHERE room_id = ? AND inactive_reason IS NULL")
+      .prepare("SELECT id FROM participants WHERE room_id = ?")
       .bind(room.id)
       .all();
     if (!(active.results || []).length) {
@@ -247,6 +271,93 @@ export function createRoomService(db, options = {}) {
     // for rooms that still have participants.
     await touchRoom(room.id, timestamp);
 
+    return { ok: true };
+  }
+
+  // Remove one participant's row for good.
+  //
+  // This exists because leaving only stamps `inactive_reason = 'left'` — the row
+  // (and the nickname on it) stays behind forever. Somebody who joined a room,
+  // left, and joined again with 「加入」 gets a brand-new participantId each time
+  // (`joinRoom` mints a random one), so the roster fills up with several rows for
+  // the same person and no way to tell which is which.
+  //
+  // Two deliberate limits:
+  //   - the host may only clear rows that are already gone. Kicking somebody who
+  //     is watching would be a different, much more disruptive feature.
+  //   - the row is deleted, not flagged, so the same person can join again later
+  //     and get a clean identity. Their recovery token is left alone for the same
+  //     reason: this cleans up a stale entry, it does not ban anybody.
+  async function removeParticipant(roomId, input = {}) {
+    const cleanRoomId = normalizeRoomId(roomId);
+    const room = await requireRoom(cleanRoomId);
+    await requireHost(room, input.hostToken);
+    const targetId = normalizeId(input.participantId, "participantId", LIMITS.participantId);
+    const target = await getParticipant(cleanRoomId, targetId);
+    if (!target) return { ok: true, removed: false };
+
+    // The host cannot remove itself: the room would be left without its owner and
+    // the row is also the room's `host_participant_id`.
+    if (targetId === room.host_participant_id) {
+      throw new HttpError(400, "Cannot remove the host");
+    }
+    if (target.role === "host") {
+      throw new HttpError(400, "Cannot remove the host");
+    }
+
+    // Only a participant that has actually gone. "Gone" has to be the same rule
+    // the panel uses, because the panel is what offers the button: the row turns
+    // grey at PRESENCE_WINDOW_MS, so that is the earliest moment a host may act on
+    // it. A longer server-side window would put a 「移除」 button on screen that is
+    // guaranteed to fail with a 400 for the next few minutes.
+    const cutoff = Date.parse(now()) - PRESENCE_WINDOW_MS;
+    const silent = Date.parse(target.updated_at) < cutoff;
+    if (!target.inactive_reason && !silent) {
+      throw new HttpError(400, "Participant is still active");
+    }
+
+    const timestamp = now();
+    await db
+      .prepare("DELETE FROM participants WHERE id = ? AND room_id = ?")
+      .bind(targetId, cleanRoomId)
+      .run();
+    await touchRoom(cleanRoomId, timestamp);
+    return { ok: true, removed: true, participantId: targetId };
+  }
+
+  // "I still have this room open", without saying anything about playback.
+  //
+  // Why this exists: a participant only ever wrote to the room from the tab that
+  // owned sync, so a member who joined and did not take over reported nothing —
+  // and the roster called them offline after five minutes. Presence and "is
+  // driving the player" are two different facts and this endpoint only asserts the
+  // first one.
+  //
+  // It deliberately touches `updated_at` and nothing else. Writing `state_json`
+  // here would be actively harmful: every tab of one person shares a single
+  // participant row, so a background tab pinging would overwrite the position its
+  // syncing sibling just published.
+  async function pingParticipant(roomId, input = {}) {
+    const cleanRoomId = normalizeRoomId(roomId);
+    const room = await requireRoom(cleanRoomId);
+    const participantId = normalizeId(input.participantId, "participantId", LIMITS.participantId);
+    const participant = await getParticipant(cleanRoomId, participantId);
+    if (!participant) throw new HttpError(404, "Participant not found");
+
+    // Same credentials as a normal report: presence must not be forgeable for
+    // somebody else, or a single client could keep an absent friend "online".
+    if (participant.role === "host") {
+      await requireHost(room, input.hostToken);
+    } else {
+      await requireParticipantToken(participant, input.participantToken);
+    }
+
+    const timestamp = now();
+    await db
+      .prepare("UPDATE participants SET updated_at = ?, inactive_reason = NULL WHERE id = ? AND room_id = ?")
+      .bind(timestamp, participantId, cleanRoomId)
+      .run();
+    await touchRoom(cleanRoomId, timestamp);
     return { ok: true };
   }
 
@@ -264,10 +375,14 @@ export function createRoomService(db, options = {}) {
       .all();
 
     // A participant that has been silent for a long stretch is gone (tab closed,
-    // browser crashed, laptop asleep). Dropping them here keeps the roster free of
-    // "offline ghosts" without needing a cleanup job. Leaving a room explicitly
+    // browser crashed, laptop asleep). Reporting that here keeps the roster free of
+    // "online ghosts" without needing a cleanup job. Leaving a room explicitly
     // removes the row outright; this is the safety net for everything else.
-    const cutoff = Date.parse(now()) - PARTICIPANT_TTL_MS;
+    //
+    // The threshold is the client's presence window, not a separate server-side
+    // one: the panel computes the same verdict from `updatedAt`, and two different
+    // numbers would let the two disagree about who is in the room.
+    const cutoff = Date.parse(now()) - PRESENCE_WINDOW_MS;
     const participants = (result.results || []).map((row) => ({
         participantId: row.id,
         displayName: row.display_name,
@@ -335,6 +450,13 @@ export function createRoomService(db, options = {}) {
     const timestamp = now();
     let room = await getRoom(cleanRoomId);
     let hostToken = null;
+    // What this participant actually becomes. Normally the recovery row's role,
+    // but a host recovery into a room somebody else owns must not produce a
+    // second `role = 'host'` row: the room points at one participant, every
+    // host write is checked against that pointer's credential, and a stray host
+    // row has no credential at all — so it can never report again, and presence
+    // would age it out as offline while the person is looking at the panel.
+    let role = recovery.role;
     if (!room) {
       if (recovery.role === "host") {
         hostToken = HOST_TOKEN_PREFIX + randomToken(randomBytes, 32);
@@ -349,22 +471,31 @@ export function createRoomService(db, options = {}) {
           .bind(cleanRoomId, reservedHostId, reservedHash, timestamp, timestamp).run();
       }
       room = await getRoom(cleanRoomId);
-    } else if (recovery.role === "host" && room.host_participant_id === recovery.participant_id) {
+    } else if (recovery.role === "host" && (room.host_participant_id === recovery.participant_id || !room.host_participant_id)) {
+      // Ours, or ownerless: either way this participant is the host the room
+      // should point at, and it needs a credential to write with.
       hostToken = HOST_TOKEN_PREFIX + randomToken(randomBytes, 32);
       await db.prepare("UPDATE rooms SET host_participant_id = ?, host_token_hash = ?, updated_at = ? WHERE id = ?")
         .bind(recovery.participant_id, await tokenHasher(hostToken), timestamp, cleanRoomId).run();
+    } else if (recovery.role === "host") {
+      // Somebody else hosts now. Refuse the title rather than create a row that
+      // the server will reject on every write; the recovery record follows, so a
+      // later resume does not ask for it again.
+      role = "participant";
+      await db.prepare("UPDATE participant_recoveries SET role = 'participant', updated_at = ? WHERE room_id = ? AND participant_id = ?")
+        .bind(timestamp, cleanRoomId, recovery.participant_id).run();
     }
     const participantToken = randomToken(randomBytes, 32);
     const participantTokenHash = await tokenHasher(participantToken);
     const existing = await getParticipant(cleanRoomId, recovery.participant_id);
     if (existing) {
-      await db.prepare("UPDATE participants SET inactive_reason = NULL, updated_at = ?, participant_token_hash = ? WHERE id = ? AND room_id = ?")
-        .bind(timestamp, participantTokenHash, recovery.participant_id, cleanRoomId).run();
+      await db.prepare("UPDATE participants SET role = ?, inactive_reason = NULL, updated_at = ?, participant_token_hash = ? WHERE id = ? AND room_id = ?")
+        .bind(role, timestamp, participantTokenHash, recovery.participant_id, cleanRoomId).run();
     } else {
       await db.prepare("INSERT INTO participants (id, room_id, display_name, role, participant_token_hash, state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', ?, ?)")
-        .bind(recovery.participant_id, cleanRoomId, recovery.display_name, recovery.role, participantTokenHash, timestamp, timestamp).run();
+        .bind(recovery.participant_id, cleanRoomId, recovery.display_name, role, participantTokenHash, timestamp, timestamp).run();
     }
-    return { roomId: cleanRoomId, participantId: recovery.participant_id, participantToken, recoveryToken, role: recovery.role, ...(hostToken ? { hostToken } : {}) };
+    return { roomId: cleanRoomId, participantId: recovery.participant_id, participantToken, recoveryToken, role, ...(hostToken ? { hostToken } : {}) };
   }
 
   async function transferHost(roomId, input = {}) {
@@ -427,7 +558,9 @@ export function createRoomService(db, options = {}) {
     transferHost,
     claimHost,
     updateState,
+    pingParticipant,
     leaveRoom,
+    removeParticipant,
     getState
   };
 }
@@ -473,9 +606,22 @@ function normalizeOptionalString(value, fieldName, maxLength, truncate) {
   return text;
 }
 
-const PARTICIPANT_TTL_MS = 5 * 60 * 1000; // see getState
+// How long silence makes somebody "gone". This MUST equal the client's
+// `presenceWindowMs` (userscript/watch-party.user.js): the panel greys a row out
+// at that age and offers 「移除」, and the server refuses the removal with
+// "Participant is still active" until the same age. One number, so the button can
+// never appear before it works.
+//
+// Note this is a *display* threshold, not a retention one: a quiet row is never
+// deleted here, so being wrong in the late direction costs nothing beyond the
+// panel mirroring an old `paused` flag a moment longer.
+const PRESENCE_WINDOW_MS = 90 * 1000;
 const RECOVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const HOST_TAKEOVER_GRACE_MS = 60 * 1000;
+// The takeover grace is the same window, on purpose. The panel only offers
+// 「成为房主」 once it has decided the host is gone, so a shorter server-side grace
+// would be invisible; a longer one would let the button fail. Tying it to the
+// constant means neither can drift.
+const HOST_TAKEOVER_GRACE_MS = PRESENCE_WINDOW_MS;
 
 function normalizePlaybackState(value, previous) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -493,6 +639,9 @@ function normalizePlaybackState(value, previous) {
     // Co-op flags: "my playback is stuck" and the host's "stop waiting for me".
     buffering: Boolean(value.buffering),
     skipWait: Boolean(value.skipWait),
+    // Playback speed, so a follower extrapolates at the host's rate. Sent by 2.1.0
+    // and later; older clients leave it out and everyone assumes 1×.
+    rate: normalizeRate(value.rate),
     // A member explicitly following the host across a *different* video page
     // (same show, two sites). The room needs to know so their jump requests are
     // still honoured and the panel can say why they are following.
@@ -543,6 +692,15 @@ function normalizeFiniteNumber(value, fieldName, min, max) {
     throw new HttpError(400, `${fieldName} must be a finite number`);
   }
   return Math.min(max, Math.max(min, number));
+}
+
+// Playback speed is decoration on the wire: a follower uses it to extrapolate at
+// the host's rate, and an odd value must never fail an otherwise good report. So
+// anything missing or out of range quietly becomes 1×.
+function normalizeRate(value) {
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate < 0.25 || rate > 4) return 1;
+  return Math.round(rate * 100) / 100;
 }
 
 // `currentTime` is the one field a client is allowed to be unsure about: it sends
