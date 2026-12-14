@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// One-command release: build -> test -> deploy -> verify.
+// One-command release: build -> test -> commit -> deploy -> verify -> push.
 //
 // Why this exists: every release used to be retyped by hand (tar, scp, ssh,
 // curl), so the same Windows traps were paid for again on every version
@@ -25,8 +25,8 @@
 //      9-60 s resolving the package on every call (`spawn EPERM` is long gone).
 //
 // Usage:
-//   node scripts/release.mjs                 build, test, deploy both pages
-//   node scripts/release.mjs --dry-run       ...but stop before touching prod
+//   node scripts/release.mjs                 build, test, commit, deploy, verify, push
+//   node scripts/release.mjs --dry-run       build + test only; no git or prod
 //   node scripts/release.mjs --only=home     one target (home|guide|backend)
 //   node scripts/release.mjs --backend       also sync the self-hosted server
 //   node scripts/release.mjs --verify-only   just re-check what is live
@@ -35,6 +35,12 @@
 //
 // Anything the release cannot prove (a failed hash, a missing credential, a
 // non-200) stops it. A release that cannot be verified is not a release.
+//
+// Git is part of the release, not an optional chore someone remembers later:
+// source is committed locally before deploying, and pushed to origin/main only
+// after every live URL has been verified byte-for-byte. A failed deploy keeps
+// the commit local; a failed push leaves the stamp updated so a rerun only
+// retries the push. See scripts/release-git.mjs and AGENTS.md.
 
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -51,6 +57,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { commitReleaseChanges, pushRelease } from "./release-git.mjs";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -492,12 +499,12 @@ async function stageGuard(artifacts) {
       note("产物与上次发布完全一致，无需重发");
       done();
       process.stdout.write(`\n${ok("已经是最新版")} v${version}（内容未变）\n`);
-      process.exit(0);
+      return false;
     }
     // --force: the caller wants the pipeline exercised anyway.
     note(warn("产物与上次发布一致（--force：照常重发）"));
     done();
-    return;
+    return true;
   }
   if (last && last.version === version) {
     // Monkey script hosts only publish when @version grows, so the same version
@@ -507,6 +514,42 @@ async function stageGuard(artifacts) {
     note(warn(`${msg}（--force 放行）`));
   }
   done(last ? `v${last.version} → v${version}` : "首次发布记录");
+  return true;
+}
+
+function stageGitCommit({ release = true } = {}) {
+  step("提交源码到本地 Git");
+  try {
+    const result = commitReleaseChanges({ root, version, release });
+    if (!result.committed) {
+      note("源码没有新改动，无需提交");
+      done();
+      return result;
+    }
+    done(`${result.sha.slice(0, 7)} · ${result.message} · ${result.files.length} 个文件`);
+    return result;
+  } catch (err) {
+    die("Git 提交未完成", `${err.message}\n  未部署、未推送。处理后可重跑 npm run release`);
+  }
+}
+
+function stageGitPush() {
+  step("推送 main 到 GitHub");
+  try {
+    const result = pushRelease({ root });
+    if (!result.pushed) {
+      note("origin/main 已经指向本地 HEAD，无需推送");
+      done();
+      return result;
+    }
+    done(`origin/main → ${result.sha.slice(0, 7)}`);
+    return result;
+  } catch (err) {
+    die(
+      "线上核对已通过，但源码未推送到 GitHub",
+      `${err.message}\n  本地提交已保留；修复后重跑 npm run release，产物未变时只会补推，不会重复部署`,
+    );
+  }
 }
 
 function deployTargets() {
@@ -802,8 +845,24 @@ async function main() {
 
   const artifacts = await stageBuild();
   await stageTest();
-  await stageGuard(artifacts);
+  const changed = await stageGuard(artifacts);
 
+  if (DRY_RUN) {
+    step("Git 同步");
+    note("--dry-run：不提交、不推送、不部署");
+    done();
+    return;
+  }
+  if (!changed) {
+    // Artifact is already live (or a previous run deployed and recorded its
+    // stamp, then failed to push). Commit source-only changes (docs, tests,
+    // tooling) and push whatever is pending, without redeploying.
+    stageGitCommit({ release: false });
+    stageGitPush();
+    return;
+  }
+
+  stageGitCommit();
   const { pages } = await stageDeployPages(artifacts);
 
   let backend = null;
@@ -818,8 +877,9 @@ async function main() {
   stageSummary(artifacts, pages, backend);
 
   if (!DRY_RUN) {
+    const pushed = stageGitPush();
     process.stdout.write(
-      `\n${ok("发布完成。")}油猴会在下次检查更新时升到 v${version}，` +
+      `\n${ok("发布完成。")}源码已在 GitHub（${pushed.sha.slice(0, 7)}），油猴会在下次检查更新时升到 v${version}，` +
         `或让用户去 ${homeUrl} 重装。\n`
     );
   }

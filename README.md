@@ -320,7 +320,7 @@ cp site/config.example.json site/config.json                 # 填入你的后�
 
 `site/wrangler.toml`、`site/wrangler.home.toml` 与 `site/config.json` 都**不入库**，真实域名只保存在本地，仓库里只有占位模板。
 
-四个 npm 脚本：
+相关 npm 脚本：
 
 ```bash
 npm run site:build           # 生成 site/dist/（该目录不入库）
@@ -328,6 +328,28 @@ npm run site:deploy:guide    # 生成 + 部署教程页
 npm run site:deploy:home     # 生成 + 部署首页
 npm run site:deploy          # 依次部署两个页面
 ```
+
+### 发版与 GitHub 同步
+
+发布不只是部署上线，还包括把**同一版本的源码**提交并推送到 GitHub。正常发版直接运行：
+
+```bash
+npm run release              # 构建 → 测试 → 版本闸门 → 本地 commit → 部署 → 核对线上 → 推送 main
+npm run release:dry          # 只构建 + 测试，不提交、不推送、不部署
+npm run release:verify       # 只核对线上字节
+```
+
+脚本按以下顺序执行，任何一步失败都会停止并说明卡在哪里：
+
+1. 构建 `site/dist` 并跑全量测试；
+2. 版本闸门：产物没变且已经发布过就跳过重复部署，只把尚未推送的源码提交补推上去；改了内容却没升 `@version` 会拒绝；
+3. 只把项目源码（`AGENTS.md`、用户脚本、Worker / 自建后端、站点源码、脚本、测试、文档）提交到本地 `main`，提交信息为 `release: vX.Y.Z`；
+4. 部署静态页，后端指纹变化时再同步自建服务器，并从生产环境逐字节核对线上内容；
+5. 线上核对通过后 `git push origin main`，并核对远端 `refs/heads/main` 确实指向本地 `HEAD`。
+
+提交前会检查分支必须是 `main`、私有/本地产物没有被 Git 跟踪且仍被忽略、暂存区没有混入源码范围外的文件。`.gitignore` 中的部署配置（真实域名 / D1 id）、`HANDOFF.md`、`.workbuddy/`、依赖与数据库、构建产物、临时探测目录（`_probe-*/`、`_notes-*.txt`）永远不会被自动提交。
+
+如果部署失败，本地提交会保留，但不会推送；如果部署和线上核对成功而推送失败，修复网络或权限后重跑 `npm run release` 即可补推，不会重复部署同一份产物。完整规则见 [`AGENTS.md`](AGENTS.md)。
 
 **注意 TOML 语法：顶层键（`name`、`compatibility_date`、`routes`）必须写在任何 `[table]` 之前**，否则 `routes` 会被当成 `[assets]` 的字段而静默失效，只部署到 `*.workers.dev`、不绑域名。教程页的 `routes` 里写着两条域名，首页的 `routes` 里写着一条，都要保持在 `[assets]` 上方。
 

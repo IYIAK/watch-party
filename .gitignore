@@ -16,3 +16,6 @@ server/data/
 .workbuddy/
 # 沙箱下 npx wrangler 会 spawn EPERM，部署时临时本地安装一份；用完删掉，别入库
 .wrangler-run/
+# 临时探测目录与个人排查笔记（不属于项目源码）
+_probe-*/
+_notes-*.txt
