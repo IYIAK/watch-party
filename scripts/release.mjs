@@ -555,7 +555,7 @@ function stageGitPush() {
 function deployTargets() {
   const targets = [];
   if (!ONLY || ONLY === "home") {
-    targets.push({ name: "home", label: "首页 watch-party.sceneee.xyz", config: "site/wrangler.home.toml" });
+    targets.push({ name: "home", label: "首页 watch-party-home", config: "site/wrangler.home.toml" });
   }
   if (!ONLY || ONLY === "guide") {
     targets.push({ name: "guide", label: "教程页 watch-party-guide", config: "site/wrangler.toml" });

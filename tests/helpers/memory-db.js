@@ -164,6 +164,16 @@ class Statement {
       const [updated_at, room_id] = p; const row = this.tables.roomRecoveries.get(room_id); if (row) row.updated_at = updated_at; return { success: true };
     }
 
+    if (sql.startsWith("UPDATE room_recoveries SET expires_at")) {
+      const [expires_at, updated_at, room_id, renewBefore] = p;
+      const row = this.tables.roomRecoveries.get(room_id);
+      if (row && (renewBefore === undefined || row.updated_at < renewBefore)) {
+        row.expires_at = expires_at;
+        row.updated_at = updated_at;
+      }
+      return { success: true };
+    }
+
     if (sql.startsWith("UPDATE participant_recoveries SET role")) {
       const [updated_at, room_id, participant_id] = p;
       for (const row of this.tables.participantRecoveries.values()) {

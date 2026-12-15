@@ -423,18 +423,35 @@ export function createRoomService(db, options = {}) {
       .first();
   }
 
+  async function renewRecoveryRecord(roomId, timestamp) {
+    const expiresAt = new Date(Date.parse(timestamp) + RECOVERY_TTL_MS).toISOString();
+    await db
+      .prepare("UPDATE room_recoveries SET expires_at = ?, updated_at = ? WHERE room_id = ?")
+      .bind(expiresAt, timestamp, roomId)
+      .run();
+  }
+
   async function touchRoom(roomId, timestamp) {
     await db
       .prepare("UPDATE rooms SET updated_at = ? WHERE id = ?")
       .bind(timestamp, roomId)
       .run();
+    const renewBefore = new Date(Date.parse(timestamp) - RECOVERY_RENEW_INTERVAL_MS).toISOString();
+    const expiresAt = new Date(Date.parse(timestamp) + RECOVERY_TTL_MS).toISOString();
+    await db
+      .prepare("UPDATE room_recoveries SET expires_at = ?, updated_at = ? WHERE room_id = ? AND updated_at < ?")
+      .bind(expiresAt, timestamp, roomId, renewBefore)
+      .run();
   }
 
   async function ensureRecoveryRecord(roomId, timestamp) {
+    const expiresAt = new Date(Date.parse(timestamp) + RECOVERY_TTL_MS).toISOString();
     const existing = await db.prepare("SELECT room_id FROM room_recoveries WHERE room_id = ?").bind(roomId).first();
     if (!existing) {
       await db.prepare("INSERT INTO room_recoveries (room_id, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?)")
-        .bind(roomId, new Date(Date.parse(timestamp) + RECOVERY_TTL_MS).toISOString(), timestamp, timestamp).run();
+        .bind(roomId, expiresAt, timestamp, timestamp).run();
+    } else {
+      await renewRecoveryRecord(roomId, timestamp);
     }
   }
 
@@ -448,6 +465,7 @@ export function createRoomService(db, options = {}) {
     const roomRecovery = await db.prepare("SELECT * FROM room_recoveries WHERE room_id = ?").bind(cleanRoomId).first();
     if (!roomRecovery || Date.parse(roomRecovery.expires_at) < Date.parse(now())) throw new HttpError(410, "Recovery expired");
     const timestamp = now();
+    await renewRecoveryRecord(cleanRoomId, timestamp);
     let room = await getRoom(cleanRoomId);
     let hostToken = null;
     // What this participant actually becomes. Normally the recovery row's role,
@@ -514,6 +532,7 @@ export function createRoomService(db, options = {}) {
     // fresh credential with its participant token on the next state poll; this
     // closes the window where the former host could keep reporting as host.
     await db.prepare("UPDATE rooms SET host_participant_id = ?, host_token_hash = NULL, updated_at = ? WHERE id = ?").bind(targetId, timestamp, cleanRoomId).run();
+    await ensureRecoveryRecord(cleanRoomId, timestamp);
     return { ok: true, hostParticipantId: targetId };
   }
 
@@ -538,6 +557,7 @@ export function createRoomService(db, options = {}) {
     await db.prepare("UPDATE participant_recoveries SET role = 'host', updated_at = ? WHERE room_id = ? AND participant_id = ?").bind(timestamp, cleanRoomId, participantId).run();
     await db.prepare("UPDATE rooms SET host_participant_id = ?, host_token_hash = ?, updated_at = ? WHERE id = ?")
       .bind(participantId, await tokenHasher(hostToken), timestamp, cleanRoomId).run();
+    await ensureRecoveryRecord(cleanRoomId, timestamp);
     return { ok: true, role: "host", hostToken, hostParticipantId: participantId };
   }
 
@@ -617,6 +637,7 @@ function normalizeOptionalString(value, fieldName, maxLength, truncate) {
 // panel mirroring an old `paused` flag a moment longer.
 const PRESENCE_WINDOW_MS = 90 * 1000;
 const RECOVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const RECOVERY_RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // The takeover grace is the same window, on purpose. The panel only offers
 // 「成为房主」 once it has decided the host is gone, so a shorter server-side grace
 // would be invisible; a longer one would let the button fail. Tying it to the

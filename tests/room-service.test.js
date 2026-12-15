@@ -495,6 +495,105 @@ test("a valid recovery token restores the same room and identity after everyone 
   );
 });
 
+test("room activity renews the recovery window so a long-running room stays recoverable", async () => {
+  // The deadline used to be stamped once at creation and never refreshed: a
+  // room used every day for 30 days expired mid-session, and the next sweep
+  // deleted its recovery rows while people were still in the room.
+  const DAY = 24 * 60 * 60 * 1000;
+  let clock = Date.parse("2026-06-01T12:00:00.000Z");
+  const { service, db } = makeService({ options: { now: () => new Date(clock).toISOString() } });
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+
+  // Keep using the room for 100 days, but never letting it sit idle for 30.
+  for (let day = 20; day <= 100; day += 20) {
+    clock = Date.parse("2026-06-01T12:00:00.000Z") + day * DAY;
+    if (day % 40 === 20) {
+      await service.pingParticipant(host.roomId, {
+        participantId: guest.participantId,
+        participantToken: guest.participantToken
+      });
+    } else {
+      await service.updateState(host.roomId, {
+        participantId: host.participantId,
+        hostToken: host.hostToken,
+        state: { currentTime: day, duration: 3600, paused: false }
+      });
+    }
+    const record = db._roomRecoveries.get(host.roomId);
+    assert.equal(record.expires_at, new Date(clock + 30 * DAY).toISOString(), `renewed on day ${day}`);
+  }
+
+  clock = Date.parse("2026-06-01T12:00:00.000Z") + 109 * DAY;
+  const restored = await service.resumeRoom(host.roomId, { recoveryToken: guest.recoveryToken });
+  assert.equal(restored.participantId, guest.participantId);
+  assert.equal(restored.role, "participant");
+  // Resuming is activity too.
+  assert.equal(db._roomRecoveries.get(host.roomId).expires_at, new Date(clock + 30 * DAY).toISOString());
+});
+
+test("the recovery window still expires 30 days after the last activity", async () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  let clock = Date.parse("2026-06-01T12:00:00.000Z");
+  const { service } = makeService({ options: { now: () => new Date(clock).toISOString() } });
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+
+  clock += 20 * DAY;
+  await service.pingParticipant(host.roomId, {
+    participantId: guest.participantId,
+    participantToken: guest.participantToken
+  });
+
+  // 29 days after the last heartbeat: still inside the window.
+  clock += 29 * DAY;
+  const ok = await service.resumeRoom(host.roomId, { recoveryToken: host.recoveryToken });
+  assert.equal(ok.participantId, host.participantId);
+
+  // 30 days and one millisecond after that activity: gone. (resume above renewed
+  // it, so measure from its timestamp.)
+  const renewedAt = clock;
+  clock = renewedAt + 30 * DAY + 1;
+  await assert.rejects(
+    () => service.resumeRoom(host.roomId, { recoveryToken: guest.recoveryToken }),
+    (error) => error instanceof HttpError && error.status === 410 && error.message === "Recovery expired"
+  );
+});
+
+test("host handoff renews the recovery window as well", async () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  let clock = Date.parse("2026-06-01T12:00:00.000Z");
+  const { service, db } = makeService({ options: { now: () => new Date(clock).toISOString() } });
+  const host = await service.createRoom({ displayName: "Alice" });
+  const guest = await service.joinRoom(host.roomId, { displayName: "Bob" });
+
+  clock += 25 * DAY;
+  await service.transferHost(host.roomId, {
+    hostToken: host.hostToken,
+    targetParticipantId: guest.participantId
+  });
+  assert.equal(db._roomRecoveries.get(host.roomId).expires_at, new Date(clock + 30 * DAY).toISOString());
+
+  clock += 25 * DAY;
+  // The former host returns 55 days after creating the room and takes it back.
+  const back = await service.resumeRoom(host.roomId, { recoveryToken: host.recoveryToken });
+  assert.equal(back.role, "participant", "the transferred room has an active host");
+  const claimed = await service.claimHost(host.roomId, {
+    participantId: back.participantId,
+    participantToken: back.participantToken
+  });
+  assert.ok(claimed.hostToken);
+  assert.equal(db._roomRecoveries.get(host.roomId).expires_at, new Date(clock + 30 * DAY).toISOString());
+
+  // Leaving is the last write of an otherwise empty room; it must keep the
+  // recovery credentials around for a later return.
+  await service.leaveRoom(host.roomId, {
+    participantId: host.participantId,
+    hostToken: claimed.hostToken
+  });
+  assert.equal(db._roomRecoveries.get(host.roomId).expires_at, new Date(clock + 30 * DAY).toISOString());
+});
+
 test("a room whose host left can be taken over by a member", async () => {
   // Leaving as the host clears `host_participant_id` and deletes the row, so the
   // room is explicitly ownerless. The panel offers 「成为房主」 at that moment, and
@@ -657,4 +756,25 @@ test("a host recovery into a room somebody else owns becomes a participant, not 
   });
   assert.equal((await service.getState(host.roomId)).participants.length, 2);
   assert.ok(claimed.hostToken);
+});
+
+test("resuming an active room extends its 30-day recovery window", async () => {
+  let current = Date.parse("2026-06-01T00:00:00.000Z");
+  const { service } = makeService({ options: { now: () => new Date(current).toISOString() } });
+  const created = await service.createRoom({ displayName: "Alice" });
+  await service.leaveRoom(created.roomId, {
+    participantId: created.participantId,
+    hostToken: created.hostToken,
+    participantToken: created.participantToken
+  });
+
+  // Day 20: resume extends expires_at to Day 50.
+  current += 20 * 24 * 60 * 60 * 1000;
+  const resumed1 = await service.resumeRoom(created.roomId, { recoveryToken: created.recoveryToken });
+  assert.equal(resumed1.roomId, created.roomId);
+
+  // Day 45 (past the original Day 30 expiry, still inside the renewed window): still succeeds.
+  current += 25 * 24 * 60 * 60 * 1000;
+  const resumed2 = await service.resumeRoom(created.roomId, { recoveryToken: created.recoveryToken });
+  assert.equal(resumed2.roomId, created.roomId);
 });

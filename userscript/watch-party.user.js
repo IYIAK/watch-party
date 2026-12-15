@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      2.3.14
+// @version      2.3.15
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -778,6 +778,9 @@
         return () => leaveListeners.delete(listener);
       },
       last: () => storage.get(lastKey, null),
+      clearLast() {
+        storage.del(lastKey);
+      },
     };
   })();
 
@@ -4153,14 +4156,14 @@
     // server's epoch guard instead of overwriting newer playback.
     window.addEventListener("pagehide", (ev) => {
       const persisted = Boolean(ev && ev.persisted);
-      diagnostic("页面卸载", { persisted, url: location.href });
+      const room = roomStore.get();
+      if (room) diagnostic("页面卸载", { persisted, url: location.href });
       if (persisted) return;
       // Deliberately *not* releasing the jump claim here. The claim exists to
       // cover exactly the moment this page is being unloaded while a sibling tab
       // is deciding what to do; releasing on the way out would reopen the window
       // that causes the second navigation. Its short TTL expires it instead.
       diagLog.flush();
-      const room = roomStore.get();
       if (!room) return;
       if (!ownsSync(room)) {
         // This tab is not driving anything, but the shared record may still name
@@ -6704,6 +6707,13 @@
       panelUi.setNotice("");
       panelUi.showForRoom();
     } catch (err) {
+      diagnostic("恢复房间失败", {
+        roomId: lastRoom && lastRoom.roomId,
+        message: err && err.message
+      });
+      if (err && (err.message === "Recovery expired" || err.message === "Invalid recovery token")) {
+        roomStore.clearLast();
+      }
       panelUi.setNotice(noticeForError(err.message), true, "error", true);
       panelUi.render();
     }
