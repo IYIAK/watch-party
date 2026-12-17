@@ -117,6 +117,24 @@ test("the export filename is local-time, sortable and ends in .txt", () => {
   assert.match(fn(new Date("not a date")), /^watch-party-diag-\d{8}-\d{6}\.txt$/);
 });
 
+test("diagnostic entry timestamps are rendered in local time, with milliseconds", () => {
+  const fn = new Function(
+    "value",
+    `${sliceFn("formatLocalTimestamp")}\nreturn formatLocalTimestamp(value);`
+  );
+  const when = new Date(2026, 11, 17, 0, 37, 8, 973);
+  // Stored entries are UTC ISO strings; they must still display as the local
+  // clock the user saw when the line was recorded (and match the local filename).
+  assert.equal(fn(when.toISOString()), "2026-12-17 00:37:08.973");
+  assert.equal(fn(when), "2026-12-17 00:37:08.973");
+  assert.equal(fn("not-a-date"), "not-a-date");
+});
+
+test("exported lines use the local timestamp renderer instead of stripping the Z", () => {
+  assert.match(SRC, /const stamp = formatLocalTimestamp\(entry\.t\);/);
+  assert.doesNotMatch(SRC, /String\(entry\.t \|\| ""\)\.replace\("T", " "\)\.replace\("Z", ""\)/);
+});
+
 test("downloadTextFile clicks a temporary anchor pointing at the full text", () => {
   const created = [];
   const revoked = [];

@@ -43,9 +43,14 @@ function source() {
   return `${sliceTransport()}\nlet pingInFlight = false;\n${sliceHeartbeat()}\n`;
 }
 
-function build() {
+function build(options = {}) {
   const calls = { claimHost: [], pings: [], diagnostics: [], errors: [] };
   let clock = 1_000_000;
+  const ownsSync = options.ownsSync || (() => false);
+  const syncOwner = {
+    ownerOf: options.ownerOf || (() => null),
+    looksAbandoned: options.looksAbandoned || (() => false)
+  };
   const stored = {
     roomId: "ABC123",
     participantId: "p_alice",
@@ -75,6 +80,7 @@ function build() {
     "diagnostic",
     "Date",
     "ownsSync",
+    "syncOwner",
     "onError",
     `${source()}return { pingNow, reissueHostCredential };`
   );
@@ -84,7 +90,8 @@ function build() {
     CONFIG_STUB,
     (...args) => calls.diagnostics.push(args),
     { now: () => clock },
-    () => false,
+    ownsSync,
+    syncOwner,
     (kind) => calls.errors.push(kind)
   );
   return {
@@ -155,6 +162,41 @@ test("repeated rejections do not turn the heartbeat into a request storm", async
   assert.equal(h.calls.claimHost.length, 2);
 });
 
+test("a non-owning tab does not race a live sync owner for the credential", async () => {
+  const h = build({
+    ownerOf: () => "owner-tab",
+    looksAbandoned: () => false
+  });
+  h.calls.pingResult = Promise.reject(new Error("Invalid host token"));
+
+  h.pingNow();
+  await h.settle();
+  assert.equal(h.calls.claimHost.length, 0, "the owner tab owns the healing path too");
+
+  const ok = await h.reissueHostCredential("fetch");
+  assert.equal(ok, false, "a direct reissue is refused while another live tab owns sync");
+  assert.equal(h.calls.claimHost.length, 0);
+});
+
+test("a passive tab may heal once the recorded owner is gone", async () => {
+  const h = build({
+    ownerOf: () => "dead-tab",
+    looksAbandoned: () => true
+  });
+  h.calls.pingResult = Promise.reject(new Error("Invalid host token"));
+
+  h.pingNow();
+  await h.settle();
+  assert.equal(h.calls.claimHost.length, 1, "nobody is left driving, so the heartbeat heals");
+});
+
+test("the sync owner may always reissue its own credential", async () => {
+  const h = build({ ownsSync: () => true });
+  const ok = await h.reissueHostCredential("fetch");
+  assert.equal(ok, true);
+  assert.equal(h.stored.hostToken, "h_fresh");
+});
+
 test("a failed reissue is reported and does not leave a broken credential behind", async () => {
   const h = build();
   h.calls.claimFails = true;
@@ -176,6 +218,7 @@ test("sync already counts as presence, so an owning tab does not ping", async ()
     "diagnostic",
     "Date",
     "ownsSync",
+    "syncOwner",
     "onError",
     `${source()}return { pingNow };`
   );
@@ -186,6 +229,7 @@ test("sync already counts as presence, so an owning tab does not ping", async ()
     () => {},
     { now: () => 0 },
     () => true,
+    { ownerOf: () => null, looksAbandoned: () => false },
     () => {}
   );
   api.pingNow();

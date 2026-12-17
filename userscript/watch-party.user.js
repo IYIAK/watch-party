@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         一起看 · 视频同步
 // @namespace    https://github.com/IYIAK/watch-party
-// @version      2.3.15
+// @version      2.3.16
 // @description  安静地和朋友同步播放进度，并可选择跟随房主。
 // @author       IYIAK
 // @match        *://*/*
@@ -395,6 +395,22 @@
     )}${pad(d.getMinutes())}${pad(d.getSeconds())}.txt`;
   }
 
+  // Entries are stored as UTC ISO strings (stable across time zones and ready for
+  // `new Date()`), but the exported file is read by a person sitting in local time
+  // next to a filename that is already local. Rendering the raw ISO text truncated
+  // the Z without converting, so in UTC+8 every line looked eight hours earlier
+  // (and, around midnight, one day earlier) than the export filename.
+  function formatLocalTimestamp(value) {
+    const d = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(d.getTime())) {
+      return String(value == null ? "" : value).replace("T", " ").replace("Z", "");
+    }
+    const pad = (n, width = 2) => String(n).padStart(width, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+      d.getHours()
+    )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  }
+
   // Save text as a file the user can hand to a developer. Unlike copyText this
   // never touches the clipboard: a diagnostic trace is a file attachment, not a
   // snippet to paste. Module level (like copyText) so tests can execute it
@@ -535,7 +551,7 @@
 
     function text() {
       return mergedEntries().map((entry) => {
-        const stamp = String(entry.t || "").replace("T", " ").replace("Z", "");
+        const stamp = formatLocalTimestamp(entry.t);
         const who = `${entry.tab || "?"}/${entry.inst || "?"}`;
         const data = entry.data == null ? "" : " " + (() => {
           try { return JSON.stringify(entry.data); } catch { return String(entry.data); }
@@ -746,6 +762,19 @@
       } catch { /* BroadcastChannel is optional */ }
     }
     if (typeof GM_addValueChangeListener === "function") {
+      try {
+        // Another tab (any origin) saved a different role, token or room record.
+        // Do not filter on the manager's `remote` flag for the same reason as
+        // syncOwner below: some managers report a cross-origin write with
+        // remote=false. Re-read the shared value instead of trusting the callback
+        // payload so a delayed echo of our own earlier write cannot win.
+        GM_addValueChangeListener(CONFIG.storageKey, () => {
+          try {
+            const parsed = storage.get(CONFIG.storageKey, null);
+            state = parsed && typeof parsed === "object" ? { ...parsed } : null;
+          } catch { /* ignore */ }
+        });
+      } catch { /* manager listener is optional */ }
       try {
         GM_addValueChangeListener(leaveEventKey, (_name, _old, value) => {
           try { dispatchLeave(typeof value === "string" ? JSON.parse(value) : value); } catch { /* ignore */ }
@@ -2682,9 +2711,10 @@
       if (room.role !== "host" && settings.get().forceSync) state.forceSync = true;
       // One-shot: the members get told about a host drag exactly once.
       if (room.role === "host" && pendingJumpId) state.hostJump = { id: pendingJumpId };
+      const sentAsHost = room.role === "host";
       const payload = { participantId: room.participantId, state };
-      if (room.role === "host" && room.hostToken) payload.hostToken = room.hostToken;
-      if (room.role !== "host" && room.participantToken) payload.participantToken = room.participantToken;
+      if (sentAsHost && room.hostToken) payload.hostToken = room.hostToken;
+      if (room.participantToken) payload.participantToken = room.participantToken;
       reportInFlight = true;
       try {
         await apiClient.reportState(room.roomId, payload);
@@ -2773,7 +2803,9 @@
         // a live credential failure or mark the room offline.
         const staleHostCredential =
           latest && latest.role !== "host" &&
-          (err.message === "Invalid host token" || err.message === "Host token required");
+          (err.message === "Invalid host token" ||
+            err.message === "Host token required" ||
+            (sentAsHost && err.message === "Participant token required"));
         if (staleHostCredential) {
           diagnostic("忽略转让前旧房主请求的凭证错误", { message: err.message });
         } else if (err.message === "sync-unavailable") {
@@ -2838,7 +2870,7 @@
       if (ownerEpoch) state.ownerEpoch = ownerEpoch;
       const payload = { participantId: room.participantId, state };
       if (room.role === "host" && room.hostToken) payload.hostToken = room.hostToken;
-      if (room.role !== "host" && room.participantToken) payload.participantToken = room.participantToken;
+      if (room.participantToken) payload.participantToken = room.participantToken;
       diagnostic("本标签不再驱动播放器", { roomId: room.roomId, reason });
       // Short timeout, and the manager's transport on purpose: this runs while the
       // page is being destroyed, so it must not wait for a transport probe or for
@@ -3009,9 +3041,17 @@
     // of error — a dropped network call is still best effort.
     let lastHostClaimAt = 0;
 
+    function canReissueHostCredential(room) {
+      if (!room) return false;
+      if (ownsSync(room)) return true;
+      const ownerTabId = syncOwner.ownerOf(room.roomId);
+      return !ownerTabId || syncOwner.looksAbandoned();
+    }
+
     async function reissueHostCredential(source) {
       const room = roomStore.get();
       if (!room || room.role !== "host" || !room.participantToken) return false;
+      if (!canReissueHostCredential(room)) return false;
       if (Date.now() - lastHostClaimAt < CONFIG.hostClaimCooldownMs) return false;
       lastHostClaimAt = Date.now();
       try {
@@ -3148,16 +3188,16 @@
         data.__clientRttMs = Math.max(0, receivedAt - sentAt);
         apiClient.noteServerTime(data.serverTime, sentAt, receivedAt);
         const self = (data.participants || []).find((p) => p.participantId === request.participantId);
-        if (self && self.role !== room.role) {
+        if (self && self.role !== current.role) {
           // A transfer changes the role on the server before this poll arrives.
           // Stop the old host immediately; otherwise its next report keeps using
           // the old host credential and produces a repeated “host token invalid”.
-          if (self.role === "participant" && room.role === "host") {
+          if (self.role === "participant" && current.role === "host") {
             deactivate();
             startPassivePoll();
           }
           roomStore.save({
-            ...room,
+            ...current,
             role: self.role,
             ...(self.role === "participant" || self.role === "host" ? { hostToken: null } : {})
           });
@@ -3338,7 +3378,23 @@
 
     function applyFollow(roomState) {
       const room = roomStore.get();
-      if (!room || room.role === "host") return; // host never follows itself
+      if (!room || room.role === "host") {
+        // Host never follows itself; clear any stale member-only state left
+        // behind after a role transfer or switching rooms.
+        mismatchVotes = { same: 0, diff: 0 };
+        if (mismatchHost) {
+          mismatchHost = null;
+          onMismatch(null);
+        }
+        if (pendingHostResume) {
+          pendingHostResume = null;
+        }
+        // The silence tracker is member-only too: a host transfer or a fresh
+        // room must not later measure a new host's outage from an old one.
+        hostSilentSince = 0;
+        hostOfflineNoticed = false;
+        return;
+      }
       const cfg = settings.get();
       const host = hostEntry(roomState);
       if (!host) return;
@@ -4081,6 +4137,13 @@
       lastHostVideoSig = "";
       lastAutoOpenedHostSig = "";
       lastPublishedState = null;
+      lastRoomState = null;
+      pendingHostResume = null;
+      mismatchVotes = { same: 0, diff: 0 };
+      if (mismatchHost) {
+        mismatchHost = null;
+        onMismatch(null);
+      }
     }
 
     function deactivate() {
@@ -4542,7 +4605,15 @@
       #wp-panel .wp-blocked-sites-title { display: flex; align-items: center; justify-content: space-between;
         gap: 8px; color: #2f3746; font-size: 12.5px; font-weight: 650; margin: 0 0 7px; }
       #wp-panel .wp-blocked-empty { color: #8a93a6; font-size: 11.5px; padding: 5px 0 7px; }
+      #wp-panel .wp-blocked-list { max-height: 156px; overflow-y: auto; overscroll-behavior: contain;
+        padding-right: 4px; margin-right: -4px; scrollbar-width: thin;
+        scrollbar-color: rgba(15,23,42,.18) transparent; }
+      #wp-panel .wp-blocked-list::-webkit-scrollbar { width: 5px; }
+      #wp-panel .wp-blocked-list::-webkit-scrollbar-track { background: transparent; }
+      #wp-panel .wp-blocked-list::-webkit-scrollbar-thumb { background: rgba(15,23,42,.16); border-radius: 99px; }
+      #wp-panel .wp-blocked-list::-webkit-scrollbar-thumb:hover { background: rgba(15,23,42,.28); }
       #wp-panel .wp-blocked-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid rgba(15,23,42,.07); }
+      #wp-panel .wp-blocked-row:last-child { border-bottom: 0; }
       #wp-panel .wp-blocked-host { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #4a5568; font-size: 11.5px; }
       #wp-panel .wp-blocked-row button { flex: 0 0 auto; display: grid; place-items: center;
         width: 26px; height: 26px; min-height: 26px; padding: 0;
@@ -4736,7 +4807,7 @@
       #wp-standby .wp-standby-hint { display: block; margin-top: 2px; color: #68758b; font-size: 11px; }
       #wp-standby button { margin-top: 8px; width: 100%; }
       #wp-mismatch-bar { background: rgba(255,138,92,.10); border: 1px solid rgba(255,138,92,.35);
-        border-radius: 12px; padding: 10px; margin: 10px 0; font-size: 12px; color: #c2410c; }
+        border-radius: 12px; padding: 10px; margin: 8px 0 10px; font-size: 12px; color: #c2410c; }
       #wp-mismatch-bar button { margin-top: 8px; width: 100%;
         background: linear-gradient(150deg, #ffb27a, #ff8a5c); color: #2a1810;
         border: 1px solid rgba(255,255,255,.24); border-radius: 10px; padding: 8px;
@@ -4749,6 +4820,10 @@
       /* Forced sync: the same slot, but as a calm status note. */
       #wp-mismatch-bar.info { background: rgba(43,108,255,.07); border-color: rgba(43,108,255,.22);
         color: #2c4bbf; }
+      #wp-mismatch-bar.info button { box-shadow: 0 6px 16px rgba(43,108,255,.18),
+        inset 0 1px 0 rgba(255,255,255,.34); }
+      #wp-mismatch-bar.info button:hover { box-shadow: 0 8px 18px rgba(43,108,255,.24),
+        inset 0 1px 0 rgba(255,255,255,.38); }
       .wp-mismatch-tag.wp-forced { color: #2b6cff; }
       #wp-host-status { display: flex; align-items: center; justify-content: space-between; gap: 8px;
         background: rgba(255,138,92,.10); border: 1px solid rgba(255,138,92,.35);
@@ -4818,8 +4893,10 @@
         box-shadow: 0 0 0 3px rgba(43,108,255,.16); }
       .wp-select-trigger:focus-visible { outline: none; border-color: #2b6cff;
         box-shadow: 0 0 0 3px rgba(43,108,255,.20); }
-      .wp-chev { margin-left: auto; font-size: 9px; line-height: 1; color: #6b7280;
+      .wp-chev { margin-left: auto; display: inline-flex; align-items: center; justify-content: center;
+        width: 14px; height: 14px; flex: 0 0 auto; color: #6b7280;
         transition: transform .16s ease; }
+      .wp-chev svg { display: block; width: 14px; height: 14px; }
       .wp-select-trigger[aria-expanded="true"] .wp-chev { transform: rotate(180deg); }
       /* The panel is overflow:hidden (rounded corners), so the menu cannot live
          inside it — it is a sibling on #wp-root and JS positions it fixed from
@@ -5455,7 +5532,7 @@
       ignore: { label: "忽略", primary: false, run: () => handlers.ignoreSeekRequest() },
       skip: { label: "不等了，继续播放", primary: false, run: () => handlers.skipWait() },
       jump: { label: "跳转到一起看的视频", primary: true, run: () => handlers.jumpToHostVideo() },
-      force: { label: "强制同步", primary: false, run: () => setForceSync(true) },
+      force: { label: "强制同步", primary: false, run: () => forceSyncHere() },
       unforce: { label: "取消强制同步", primary: false, run: () => setForceSync(false) }
     };
 
@@ -5466,6 +5543,15 @@
       toastShownKey = ""; // the bubble should reflect the new state right away
       render();
       renderToast();
+    }
+
+    // "Follow on this page anyway" is a member choice, but only the tab that
+    // owns sync can actually follow. An inactive tab must take over (or resume)
+    // first; both the panel's mismatch card and the closed-panel toast use this.
+    function forceSyncHere() {
+      settings.update({ forceSync: true });
+      if (!handlers.isActive()) handlers.activate();
+      setForceSync(true);
     }
 
     function hideToast() {
@@ -5662,7 +5748,12 @@
     }
 
     function setConnectionState(state) {
-      connectionState = state === "offline" ? "offline" : "online";
+      const next = state === "offline" ? "offline" : "online";
+      // Called with "online" on every poll. Rendering on an unchanged state
+      // rebuilt the open settings panel every few seconds and defeated the
+      // `!settingsOpen` guard in onRoomUpdate right above it.
+      if (connectionState === next) return;
+      connectionState = next;
       if (root && panel && panel.classList.contains("open")) render();
     }
 
@@ -6147,44 +6238,58 @@
       // minutes), and the leftover case where the record still names this very tab
       // even though nothing is running here. That last one used to read 「同步正在
       // 另一个标签页进行」 — about ourselves, and about a tab that is doing nothing.
-      const ownerTab = active ? null : handlers.ownerTabId();
-      const standbyBlock = active
-        ? ""
-        : (() => {
-            const abandoned = Boolean(ownerTab && handlers.ownerLooksAbandoned());
-            const mineLeftover =
-              Boolean(ownerTab) && !abandoned && Boolean(handlers.ownerIsThisTab && handlers.ownerIsThisTab());
-            const hint = !ownerTab
-              ? "还没有标签页接管同步"
-              : abandoned
-                ? "上次同步的标签页似乎已关闭"
-                : mineLeftover
-                  ? "同步已停止，可以重新接管"
-                  : "同步正在另一个标签页进行";
-            return `<div id="wp-standby">
-              <span class="wp-standby-title">当前标签页未在同步</span>
-              <span class="wp-standby-hint">${hint}</span>
-              <button class="action" id="wp-activate">同步当前标签页</button>
-            </div>`;
-          })();
-
       const mismatchHost = handlers.getMismatchHost();
       // The warning (and the jump button inside it) matters most exactly when this
       // tab is NOT the syncing one — right after joining, say: jumping opens the
       // shared video in a new tab and hands the job to it. Only the wording has to
       // differ, because a tab that was never following has not "paused following".
-      const differentVideo = Boolean(mismatchHost && mismatchHost.url);
-      const mismatchBar = !differentVideo
-        ? ""
-        : !active
-          ? `<div id="wp-mismatch-bar">你和大家不在同一个视频。
-              <button id="wp-goto">跳转到一起看的视频</button></div>`
-          : cfg.forceSync
-            ? `<div id="wp-mismatch-bar" class="info">已强制同步：你和房主不在同一页面，进度仍会跟随。
-                <button class="ghost" id="wp-unforce">取消强制同步</button></div>`
-            : `<div id="wp-mismatch-bar">你和大家不在同一个视频，已暂停跟随。
-                <button id="wp-goto">跳转到一起看的视频</button>
-                <button class="ghost" id="wp-force">强制同步</button></div>`;
+      const differentVideo = room.role !== "host" && Boolean(mismatchHost && mismatchHost.url);
+
+      const ownerTab = active ? null : handlers.ownerTabId();
+      const abandoned = Boolean(ownerTab && handlers.ownerLooksAbandoned());
+      const mineLeftover =
+        Boolean(ownerTab) && !abandoned && Boolean(handlers.ownerIsThisTab && handlers.ownerIsThisTab());
+      const otherTabSyncing = !active && Boolean(ownerTab) && !abandoned && !mineLeftover;
+
+      // When a member is on a different video and no other tab is syncing yet,
+      // offering 「同步当前标签页」 is a dead end (activating immediately pauses
+      // on mismatch). Collapse into the single mismatch card so only one primary
+      // action competes for attention.
+      const hideStandbyForMismatch = !active && differentVideo && !otherTabSyncing;
+      const standbyBlock =
+        active || hideStandbyForMismatch
+          ? ""
+          : (() => {
+              const hint = !ownerTab
+                ? "还没有标签页接管同步"
+                : abandoned
+                  ? "上次同步的标签页似乎已关闭"
+                  : mineLeftover
+                    ? "同步已停止，可以重新接管"
+                    : "同步正在另一个标签页进行";
+              return `<div id="wp-standby">
+                <span class="wp-standby-title">当前标签页未在同步</span>
+                <span class="wp-standby-hint">${hint}</span>
+                <button class="action" id="wp-activate">同步当前标签页</button>
+              </div>`;
+            })();
+
+      // Conversely, when another tab is already syncing the room, this tab is
+      // just side-browsing — keep the calm standby card and skip the orange bar.
+      const mismatchBar =
+        !differentVideo || otherTabSyncing
+          ? ""
+          : !active
+            ? `<div id="wp-mismatch-bar">当前未同步，你和大家不在同一个视频。
+                <button id="wp-goto">跳转到一起看的视频</button>${
+                  detected ? '<button class="ghost" id="wp-force">仍在此页强制同步</button>' : ""
+                }</div>`
+            : cfg.forceSync
+              ? `<div id="wp-mismatch-bar" class="info">已强制同步：你和房主不在同一页面，进度仍会跟随。
+                  <button class="ghost" id="wp-unforce">取消强制同步</button></div>`
+              : `<div id="wp-mismatch-bar">你和大家不在同一个视频，已暂停跟随。
+                  <button id="wp-goto">跳转到一起看的视频</button>
+                  <button class="ghost" id="wp-force">强制同步</button></div>`;
 
       // Host only: somebody dragged their bar and wants the room to follow.
       const seekReq = handlers.getSeekRequest();
@@ -6202,7 +6307,7 @@
       // `driftSec` is host position minus ours, so a positive number means the
       // host is further along — read it from the number itself, not from who
       // "should" be ahead.
-      const resume = handlers.getPendingHostResume();
+      const resume = room.role !== "host" ? handlers.getPendingHostResume() : null;
       const resumeBar = resume
         ? `<div id="wp-resume-bar">房主已恢复，当前相差 ${fmt(
             Math.abs(resume.driftSec)
@@ -6262,6 +6367,7 @@
         ${autoplayBar}
         ${connectionBar}
         ${standbyBlock}
+        ${mismatchBar}
         ${waitBar}
         ${requestBar}
         ${resumeBar}
@@ -6270,7 +6376,6 @@
             ? '<div class="wp-empty">正在获取房间状态…</div>'
             : list || '<div class="wp-empty">暂无参与者</div>'
         }</div>
-        ${mismatchBar}
         ${followerControls}
         ${autoOpenToggle}
         ${
@@ -6298,7 +6403,7 @@
       const gotoBtn = body.querySelector("#wp-goto");
       if (gotoBtn) gotoBtn.addEventListener("click", () => handlers.jumpToHostVideo());
       const forceBtn = body.querySelector("#wp-force");
-      if (forceBtn) forceBtn.addEventListener("click", () => setForceSync(true));
+      if (forceBtn) forceBtn.addEventListener("click", () => forceSyncHere());
       const unforceBtn = body.querySelector("#wp-unforce");
       if (unforceBtn) unforceBtn.addEventListener("click", () => setForceSync(false));
       const retryBtn = body.querySelector("#wp-retry");
@@ -6368,18 +6473,21 @@
     }
 
     function renderSettings() {
+      const prevHelpOpen = Boolean(body.querySelector(".wp-menu-help[open]"));
+      const prevBlockedList = body.querySelector(".wp-blocked-list");
+      const prevBlockedScrollTop = prevBlockedList ? prevBlockedList.scrollTop : 0;
       const cfg = settings.get();
       const diagCount = diagLog.count();
       const allowedSites = siteMatch.listAll().allowed;
       const allowedSitesMarkup = allowedSites.length
-        ? `<div class="wp-blocked-sites-title"><span>已允许域名</span><button class="ghost wp-blocked-clear" id="wp-clear-blocked">全部解除</button></div>${allowedSites
+        ? `<div class="wp-blocked-sites-title"><span>已允许域名</span><button class="ghost wp-blocked-clear" id="wp-clear-blocked">全部解除</button></div><div class="wp-blocked-list">${allowedSites
             .map(
               (host) => `<div class="wp-blocked-row"><span class="wp-blocked-host" title="${escapeHtml(host)}">${escapeHtml(
                 host
               )}</span><button class="ghost wp-icon-button wp-unblock-site" data-host="${escapeHtml(host)}" title="解除" aria-label="解除">
                 <svg class="wp-icon" viewBox="0 0 1024 1024" aria-hidden="true"><path fill="#8a8a8a" d="M878.54 226.544h-40.717v651.469c0 44.976-36.458 81.434-81.434 81.434H267.787c-44.976 0-81.434-36.458-81.434-81.434V226.544h-40.717c-22.488 0-40.717-18.229-40.717-40.717s18.229-40.717 40.717-40.717h244.301c0-44.976 36.458-81.434 81.434-81.434h81.434c44.976 0 81.434 36.458 81.434 81.434H878.54c22.488 0 40.717 18.229 40.717 40.717s-18.229 40.717-40.717 40.717z m-122.151 0H267.787v651.469h488.602V226.544z m-325.734 81.434c22.488 0 40.717 18.229 40.717 40.717v407.168c0 22.488-18.229 40.717-40.717 40.717s-40.717-18.229-40.717-40.717V348.695c0-22.488 18.229-40.717 40.717-40.717z m162.867 0c22.488 0 40.717 18.229 40.717 40.717v407.168c0 22.488-18.229 40.717-40.717 40.717s-40.717-18.229-40.717-40.717V348.695c0-22.488 18.229-40.717 40.717-40.717z"/></svg>
               </button></div>`
-            ).join("")}`
+            ).join("")}</div>`
         : '<div class="wp-blocked-sites-title"><span>已允许域名</span></div><div class="wp-blocked-empty">暂无已允许域名</div>';
       body.innerHTML = `
         <h4><button class="ghost wp-back" id="wp-settings-back" aria-label="返回">
@@ -6393,7 +6501,7 @@
           }><span class="wp-box"></span><span class="sr-only">始终展示悬浮球</span></label>
         </div>
         <div class="wp-field-hint wp-settings-hint">关闭后不会自动出现悬浮球，可在油猴菜单点击「开始一起看」手动打开。</div>
-        <details class="wp-menu-help">
+        <details class="wp-menu-help"${prevHelpOpen ? " open" : ""}>
           <summary>查看油猴菜单示意图</summary>
           <div class="wp-menu-diagram">
             <div class="browser">
@@ -6425,7 +6533,7 @@
             <span class="wp-select">
               <button type="button" class="wp-select-trigger" aria-haspopup="listbox"
                       aria-expanded="false" aria-label="展示模式">
-                <span class="wp-select-value">${MODE_NAMES[cfg.displayMode] || MODE_NAMES.quiet}</span><span class="wp-chev">▾</span>
+                <span class="wp-select-value">${MODE_NAMES[cfg.displayMode] || MODE_NAMES.quiet}</span><span class="wp-chev" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span>
               </button>
             </span>
           </span>
@@ -6446,6 +6554,10 @@
         </div>
         <div class="wp-field-hint wp-settings-hint">出问题时把这份日志发给开发者，不用一直开着控制台。</div>
       `;
+      const nextBlockedList = body.querySelector(".wp-blocked-list");
+      if (nextBlockedList && prevBlockedScrollTop) {
+        nextBlockedList.scrollTop = prevBlockedScrollTop;
+      }
       body.querySelector("#wp-settings-back").addEventListener("click", closeSettings);
       body.querySelector("#wp-show-ball").addEventListener("change", (event) => {
         settings.update({ showFloatingBall: event.target.checked });
@@ -6620,7 +6732,7 @@
         if (!root) return; // nothing mounted -> nothing to update
         setConnectionState("online");
         setFabState(roomStore.inRoom() ? "in-room" : "idle");
-        if (panel.classList.contains("open")) {
+        if (panel.classList.contains("open") && !settingsOpen) {
           // No hover juggling needed any more: render() compares the markup it
           // would produce against what is already on screen and leaves the DOM
           // alone when only the clock moved. Deferring the rebuild while the

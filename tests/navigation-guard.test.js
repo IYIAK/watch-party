@@ -148,6 +148,11 @@ function buildLog(storage, options = {}) {
   const fakeWindow = { addEventListener: () => {} };
   const fakeDocument = { querySelectorAll: () => ({ length: 1 }), visibilityState: "visible", addEventListener: () => {} };
   const body = sliceBlock("  const diagLog = (() => {").replace(/^  const diagLog = \(\(\) => \{/, "");
+  const stampStart = SRC.indexOf("  function formatLocalTimestamp(value) {");
+  assert.ok(stampStart > 0, "found formatLocalTimestamp");
+  const stampEnd = SRC.indexOf("\n  // Save text as a file", stampStart);
+  assert.ok(stampEnd > stampStart, "found the end of formatLocalTimestamp");
+  const stampHelper = SRC.slice(stampStart, stampEnd);
   const runner = new Function(
     "CONFIG",
     "storage",
@@ -155,6 +160,7 @@ function buildLog(storage, options = {}) {
     "location",
     "window",
     "setTimeout",
+    "formatLocalTimestamp",
     `${body}\n  return { record, text, clear, flush, count, setIdentity };\n`
   );
   const api = runner(
@@ -163,7 +169,8 @@ function buildLog(storage, options = {}) {
     fakeDocument,
     { href: "https://www.bilibili.com/video/BV1xx" },
     fakeWindow,
-    (fn) => { timers.push(fn); return timers.length; }
+    (fn) => { timers.push(fn); return timers.length; },
+    new Function("value", `${stampHelper}\nreturn formatLocalTimestamp(value);`)
   );
   api.timers = timers;
   return api;

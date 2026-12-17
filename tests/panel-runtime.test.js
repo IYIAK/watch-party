@@ -495,6 +495,127 @@ test("a room nobody is syncing says exactly that", () => {
   assert.match(html, /还没有标签页接管同步/);
 });
 
+test("a host never renders the member-only mismatch or resume bars from stale state", () => {
+  const staleMismatch = { url: "https://www.bilibili.com/video/BV1STALE", videoKey: "bili:BV1STALE" };
+  const staleResume = { driftSec: 12, at: Date.now(), host: { currentTime: 30 } };
+  const build = makePanel({
+    room: { role: "host", participantId: "p_host" },
+    handlers: {
+      getMismatchHost: () => staleMismatch,
+      getPendingHostResume: () => staleResume
+    }
+  });
+  const html = build(roomState([participant({ participantId: "p_host" })]));
+  assert.doesNotMatch(html, /wp-mismatch-bar/, "a host cannot be on the wrong video relative to itself");
+  assert.doesNotMatch(html, /wp-resume-bar/, "a host has nobody to ask about resuming");
+});
+
+test("the same bars are still shown to a member who is not syncing", () => {
+  const mismatch = { url: "https://www.bilibili.com/video/BV1HOST", videoKey: "bili:BV1HOST" };
+  const resume = { driftSec: 12, at: Date.now(), host: { currentTime: 30 } };
+  const build = makePanel({
+    active: false,
+    handlers: {
+      getMismatchHost: () => mismatch,
+      getPendingHostResume: () => resume
+    }
+  });
+  const html = build(roomState([participant(), participant({ participantId: "p_self", role: "participant" })]));
+  assert.match(html, /wp-mismatch-bar/);
+  assert.match(html, /wp-resume-bar/);
+});
+
+test("an inactive mismatched member sees one mismatch card, not a competing standby card", () => {
+  const mismatch = { url: "https://www.bilibili.com/video/BV1HOST", videoKey: "bili:BV1HOST" };
+  const build = makePanel({
+    active: false,
+    handlers: { getMismatchHost: () => mismatch }
+  });
+  const html = build(roomState([participant(), participant({ participantId: "p_self", role: "participant" })]));
+  assert.match(html, /id="wp-mismatch-bar"/);
+  assert.match(html, /当前未同步，你和大家不在同一个视频。/);
+  assert.match(html, /id="wp-goto"[^>]*>跳转到一起看的视频</);
+  assert.match(html, /id="wp-force"[^>]*>仍在此页强制同步</);
+  assert.doesNotMatch(html, /id="wp-standby"/, "the standby card would duplicate the same choice");
+  assert.doesNotMatch(html, /id="wp-activate"/);
+});
+
+test("an inactive mismatched member without a detected player gets only the jump action", () => {
+  const mismatch = { url: "https://www.bilibili.com/video/BV1HOST", videoKey: "bili:BV1HOST" };
+  const build = makePanel({
+    active: false,
+    handlers: {
+      getMismatchHost: () => mismatch,
+      isVideoDetected: () => false
+    }
+  });
+  const html = build(roomState([participant(), participant({ participantId: "p_self", role: "participant" })]));
+  assert.match(html, /id="wp-mismatch-bar"/);
+  assert.match(html, /id="wp-goto"/);
+  assert.doesNotMatch(html, /id="wp-force"/, "nothing can be forced when there is no local player");
+  assert.doesNotMatch(html, /id="wp-standby"/);
+});
+
+test("a mismatch stays quiet while another live tab is already syncing this room", () => {
+  const mismatch = { url: "https://www.bilibili.com/video/BV1HOST", videoKey: "bili:BV1HOST" };
+  const build = makePanel({
+    active: false,
+    handlers: {
+      getMismatchHost: () => mismatch,
+      ownerTabId: () => "tab-other",
+      ownerIsThisTab: () => false,
+      ownerLooksAbandoned: () => false
+    }
+  });
+  const html = build(roomState([participant(), participant({ participantId: "p_self", role: "participant" })]));
+  assert.match(html, /id="wp-standby"/);
+  assert.match(html, /同步正在另一个标签页进行/);
+  assert.doesNotMatch(html, /id="wp-mismatch-bar"/, "a side-browsing tab must not also show the orange warning");
+  assert.doesNotMatch(html, /id="wp-force"/);
+});
+
+test("an abandoned owner is not treated as an active other tab syncing", () => {
+  const mismatch = { url: "https://www.bilibili.com/video/BV1HOST", videoKey: "bili:BV1HOST" };
+  const build = makePanel({
+    active: false,
+    handlers: {
+      getMismatchHost: () => mismatch,
+      ownerTabId: () => "tab-dead",
+      ownerIsThisTab: () => false,
+      ownerLooksAbandoned: () => true
+    }
+  });
+  const html = build(roomState([participant(), participant({ participantId: "p_self", role: "participant" })]));
+  assert.match(html, /id="wp-mismatch-bar"/);
+  assert.match(html, /id="wp-force"/);
+  assert.doesNotMatch(html, /id="wp-standby"/);
+});
+
+test("the mismatch card sits above the waiting, request, resume bars and the roster", () => {
+  const mismatch = { url: "https://www.bilibili.com/video/BV1HOST", videoKey: "bili:BV1HOST" };
+  const build = makePanel({
+    active: false,
+    handlers: {
+      getMismatchHost: () => mismatch,
+      getWaitingFor: () => ({ name: "朋友" }),
+      getSeekRequest: () => ({ id: "r1", fromName: "朋友", time: 25 }),
+      getPendingHostResume: () => ({ driftSec: 12, at: Date.now(), host: { currentTime: 30 } })
+    }
+  });
+  const html = build(roomState([participant(), participant({ participantId: "p_self", role: "participant" })]));
+  const at = (id) => {
+    const index = html.indexOf(`id="${id}"`);
+    assert.ok(index >= 0, `expected ${id} in the panel`);
+    return index;
+  };
+  const mismatchAt = at("wp-mismatch-bar");
+  assert.ok(mismatchAt < at("wp-wait-bar"), "mismatch warning comes before the waiting bar");
+  assert.ok(mismatchAt < at("wp-seek-req"), "mismatch warning comes before the seek request bar");
+  assert.ok(mismatchAt < at("wp-resume-bar"), "mismatch warning comes before the resume prompt");
+  assert.ok(mismatchAt < at("wp-list"), "mismatch warning is no longer buried under the roster");
+  assert.match(SRC, /#wp-mismatch-bar \{[^}]*margin: 8px 0 10px;/s);
+});
+
 // ---------------------------------------------------------------------------
 // The harness must actually be able to fail.
 //
